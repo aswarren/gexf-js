@@ -465,7 +465,9 @@ function onGraphClick(evt) {
         GexfJS.params.dashedEdges = {};
         GexfJS.params.referenceEdges = {};
         GexfJS.params.locusContigFilter = {};
+        GexfJS.params.focusedLocusNodes = {};
         GexfJS.params.focusLocusActive = false;
+        GexfJS.params.specialtyLocusVisitActive = false;
     }
     endMove();
 }
@@ -928,6 +930,19 @@ function loadGraph() {
 }
 
 function getNodeFromPos( _coords ) {
+    var _specMap = (GexfJS.params && GexfJS.params.specialtyNodeMarkers) ? GexfJS.params.specialtyNodeMarkers : null;
+    if (_specMap && !jQuery.isEmptyObject(_specMap)) {
+        for (var s = GexfJS.graph.nodeList.length - 1; s >= 0; s--) {
+            var _sd = GexfJS.graph.nodeList[s];
+            if (_sd.visible && _sd.withinFrame && _specMap[_sd.id]) {
+                var _sc = _sd.coords.actual;
+                var _sr = Math.sqrt( Math.pow( _sc.x - _coords.x , 2) + Math.pow( _sc.y - _coords.y , 2 ) );
+                if ( _sr < Math.max(_sc.r, 6.8) ) {
+                    return s;
+                }
+            }
+        }
+    }
     for (var i = GexfJS.graph.nodeList.length - 1; i >= 0; i--) {
         var _d = GexfJS.graph.nodeList[i];
         if (_d.visible && _d.withinFrame) {
@@ -1052,6 +1067,7 @@ function traceMap() {
     var _hasContigFilter = GexfJS.params.activeContigFilter && !jQuery.isEmptyObject(GexfJS.params.activeContigFilter);
     var _hasBlockFilter = GexfJS.params.activeBlockFilter && !jQuery.isEmptyObject(GexfJS.params.activeBlockFilter);
     var _isSubgraphLocusFilter = Boolean(GexfJS.params.focusLocusActive && GexfJS.params.locusFilterMode === 'subgraph');
+    var _hasFocusedLocusNodeSet = Boolean(GexfJS.params.focusedLocusNodes && !jQuery.isEmptyObject(GexfJS.params.focusedLocusNodes));
     var _hasLocusFilter = Boolean(GexfJS.params.focusLocusActive && (_isSubgraphLocusFilter || (GexfJS.params.locusContigFilter && !jQuery.isEmptyObject(GexfJS.params.locusContigFilter))));
     var _filterActive = Boolean(_hasGenomeFilter || _hasContigFilter || _hasBlockFilter || _hasLocusFilter);
     
@@ -1088,8 +1104,10 @@ function traceMap() {
         }
         var _passesLocus = true;
         if (_hasLocusFilter) {
-            if ((GexfJS.params.activeNodes && GexfJS.params.activeNodes[_d.id]) ||
-                (GexfJS.params.anchorNodes && GexfJS.params.anchorNodes[_d.id]) ||
+            var _inFocusedSet = _hasFocusedLocusNodeSet
+                ? Boolean(GexfJS.params.focusedLocusNodes[_d.id])
+                : Boolean((GexfJS.params.activeNodes && GexfJS.params.activeNodes[_d.id]) || (GexfJS.params.anchorNodes && GexfJS.params.anchorNodes[_d.id]));
+            if (_inFocusedSet ||
                 (GexfJS.params.locusSpotlightActive && GexfJS.params.locusNodeSpotlight && GexfJS.params.locusNodeSpotlight[_d.id])) {
                 _passesLocus = true;
             } else if (_isSubgraphLocusFilter) {
@@ -1174,17 +1192,22 @@ function traceMap() {
 
         var _isLinked = false;
         if (_centralNode != -1) {
+            var _highlightNeighbors = !GexfJS.params.path_active && !GexfJS.params.locusSpotlightActive;
             if (_six == _centralNode) {
-                _tagsMisEnValeur.push(_tix);
+                if (_highlightNeighbors) {
+                    _tagsMisEnValeur.push(_tix);
+                }
                 _coulTag = _dt.color.base;
                 _isLinked = true;
-                _dt.visible = true;
+                if (!_dt.filteredOut) _dt.visible = true;
             }
             if (_tix == _centralNode) {
-                _tagsMisEnValeur.push(_six);
+                if (_highlightNeighbors) {
+                    _tagsMisEnValeur.push(_six);
+                }
                 _coulTag = _ds.color.base;
                 _isLinked = true;
-                _ds.visible = true;
+                if (!_ds.filteredOut) _ds.visible = true;
             }
         }
 
@@ -1313,8 +1336,9 @@ function traceMap() {
     };
 
     // Pass 2: Draw active / spotlighted edges on top of faded background edges
-    var _spotEvBase = GexfJS.params.highlightColorOverride || "#d500f9";
-    var _spotEvFaded = GexfJS.params.highlightColorOverride ? hexToRgbaStr(GexfJS.params.highlightColorOverride, 0.45) : "rgba(213, 0, 249, 0.45)";
+    var _specEvOverride = (GexfJS.params.specialtyLocusVisitActive && GexfJS.params.specialtyLocusColor) ? GexfJS.params.specialtyLocusColor : null;
+    var _spotEvBase = GexfJS.params.highlightColorOverride || _specEvOverride || "#d500f9";
+    var _spotEvFaded = hexToRgbaStr(_spotEvBase, 0.45) || "rgba(213, 0, 249, 0.45)";
     for (var aeIdx = 0; aeIdx < _deferredActiveEdges.length; aeIdx++) {
         var _ae = _deferredActiveEdges[aeIdx];
         if (_ae.spotEdge) {
@@ -1358,18 +1382,54 @@ function traceMap() {
     var specFadeOnly = Boolean(hasSpecialtyMarkers && GexfJS.params.specialtyFadeActive !== false && !hasActiveNodes && !GexfJS.params.locusSpotlightActive);
     var isFadeMode = (_tagsMisEnValeur.length > 0 || hasActiveNodes || specFadeOnly);
 
-    var drawSpecialtyMarker = function(ctx, x, y, r, specObj, hasInnerRing) {
+    var drawSpecialtyMarker = function(ctx, x, y, r, specObj, hasInnerRing, preserveInnerFill) {
         if (!specObj || !specObj.colors || !specObj.colors.length) return;
         var cols = specObj.colors;
-        var ringR = r + (hasInnerRing ? 3.6 : 2.1);
-        var ringW = Math.max(1.8, r * 0.22);
+        var primaryCol = specObj.primaryColor || cols[0];
+        // Semantic zoom factor: 0 when zoomed in (r >= 4.8px), smoothly ramping to 1 when zoomed out (r <= 1.5px)
+        var zoomT = (r < 4.8) ? Math.max(0, Math.min(1, (4.8 - r) / 3.3)) : 0;
+        var baseRingR = r + (hasInnerRing ? 3.8 : 2.2);
+        var minZoomR = hasInnerRing ? 6.8 : 5.8;
+        var ringR = (zoomT > 0) ? Math.max(baseRingR, baseRingR * (1 - zoomT) + minZoomR * zoomT) : baseRingR;
+        var ringW = Math.max(1.9, Math.min(3.5, r * 0.22)) + (0.75 * zoomT);
 
         ctx.save();
+
+        // 1. Zoomed-out high-visibility beacon underlay (fades away cleanly as you zoom in)
+        if (zoomT > 0.02) {
+            var glowCol = hexToRgbaStr(primaryCol, (0.24 * zoomT).toFixed(3));
+            if (glowCol) {
+                ctx.lineWidth = 3.2 * zoomT;
+                ctx.strokeStyle = glowCol;
+                ctx.beginPath();
+                ctx.arc(x, y, ringR + 2.4 * zoomT, 0, Math.PI * 2, true);
+                ctx.closePath();
+                ctx.stroke();
+            }
+            ctx.lineWidth = ringW + 2.2 * zoomT;
+            ctx.strokeStyle = "rgba(255, 255, 255, " + (0.92 * zoomT).toFixed(3) + ")";
+            ctx.beginPath();
+            ctx.arc(x, y, ringR, 0, Math.PI * 2, true);
+            ctx.closePath();
+            ctx.stroke();
+
+            // When deeply zoomed out (node body < 2.6px), draw a crisp center beacon core so the ring doesn't look hollow
+            if (r < 2.6 && !preserveInnerFill) {
+                var coreR = Math.max(r, 2.3 * zoomT);
+                ctx.fillStyle = primaryCol;
+                ctx.beginPath();
+                ctx.arc(x, y, coreR, 0, Math.PI * 2, true);
+                ctx.closePath();
+                ctx.fill();
+            }
+        }
+
+        // 2. Dotted outer circle (preserves dotted-circle aesthetic for both single AND multiple stacked categories)
         ctx.lineWidth = ringW;
         if (cols.length === 1) {
             ctx.strokeStyle = cols[0];
             if (ctx.setLineDash) {
-                ctx.setLineDash([4, 2.5]);
+                ctx.setLineDash(zoomT > 0.5 ? [3.6, 2.2] : [4.2, 2.5]);
             }
             ctx.beginPath();
             ctx.arc(x, y, ringR, 0, Math.PI * 2, true);
@@ -1379,168 +1439,227 @@ function traceMap() {
                 ctx.setLineDash([]);
             }
         } else {
-            var segAngle = (Math.PI * 2) / cols.length;
-            for (var ci = 0; ci < cols.length; ci++) {
-                ctx.strokeStyle = cols[ci];
+            var circ = 2 * Math.PI * ringR;
+            var rawDashes = Math.max(cols.length * 3, Math.round(circ / 6.6));
+            // Align dash count to a multiple of cols.length so every stacked category gets equal dashes
+            var numDashes = Math.max(cols.length * 2, Math.round(rawDashes / cols.length) * cols.length);
+            var stepAngle = (Math.PI * 2) / numDashes;
+            var dashSpan = stepAngle * 0.64;
+            for (var di = 0; di < numDashes; di++) {
+                ctx.strokeStyle = cols[di % cols.length];
                 ctx.beginPath();
-                ctx.arc(x, y, ringR, ci * segAngle, (ci + 1) * segAngle - 0.08, false);
+                ctx.arc(x, y, ringR, di * stepAngle, di * stepAngle + dashSpan, false);
                 ctx.stroke();
             }
         }
 
-        // Top-right rotated diamond pip badge at -45 deg on the outer perimeter
-        var pipAngle = -Math.PI / 4;
-        var px = x + Math.cos(pipAngle) * ringR;
-        var py = y + Math.sin(pipAngle) * ringR;
-        var dSize = Math.max(3.2, Math.min(6.5, r * 0.42));
-        ctx.translate(px, py);
-        ctx.rotate(Math.PI / 4);
-        ctx.fillStyle = specObj.primaryColor || cols[0];
-        ctx.strokeStyle = "#ffffff";
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.rect(-dSize * 0.5, -dSize * 0.5, dSize, dSize);
-        ctx.fill();
-        ctx.stroke();
+        // 3. Top-right rotated diamond pip badge(s) at -45 deg on the outer perimeter (up to 3 stacked category pips)
+        var pipCount = Math.min(cols.length, 3);
+        var basePipAngle = -Math.PI / 4;
+        var pipSpread = 0.44;
+        var dSize = Math.max(3.2 * (1 - zoomT) + 4.4 * zoomT, Math.min(6.6, r * 0.42));
+        for (var pi = 0; pi < pipCount; pi++) {
+            var pAngle = basePipAngle + (pi - (pipCount - 1) * 0.5) * pipSpread;
+            var px = x + Math.cos(pAngle) * ringR;
+            var py = y + Math.sin(pAngle) * ringR;
+            ctx.save();
+            ctx.translate(px, py);
+            ctx.rotate(Math.PI / 4);
+            ctx.fillStyle = cols[pi];
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            ctx.rect(-dSize * 0.5, -dSize * 0.5, dSize, dSize);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+        }
         ctx.restore();
     };
 
+    var drawSingleNodeBody = function(_d, idxNum) {
+        // 2. Is this node a focal active node, a flanking conserved anchor node, or a marked specialty gene node?
+        var isFocalNode = Boolean(GexfJS.params.activeNodes && GexfJS.params.activeNodes[_d.id]);
+        var isAnchorNode = Boolean(GexfJS.params.anchorNodes && GexfJS.params.anchorNodes[_d.id]);
+        var isNodeActive = isFocalNode || isAnchorNode;
+        var spotNode = (GexfJS.params.locusSpotlightActive && GexfJS.params.locusNodeSpotlight) ? GexfJS.params.locusNodeSpotlight[_d.id] : null;
+        var isNodeSpotlighted = Boolean(spotNode && (spotNode.hasEvent || spotNode.hasRef));
+        var isSpotInLocus = Boolean(spotNode && spotNode.inLocus !== false);
+        var specMarker = (hasSpecialtyMarkers && GexfJS.params.specialtyNodeMarkers) ? GexfJS.params.specialtyNodeMarkers[_d.id] : null;
+        var isSpecMarked = Boolean(specMarker && specMarker.colors && specMarker.colors.length > 0);
+
+        // 3. Should it be grey?
+        var shouldBeGrey = GexfJS.params.locusSpotlightActive
+            ? (!isNodeSpotlighted && !isSpecMarked)
+            : (specFadeOnly
+                ? (!_d.isTag && !isSpecMarked)
+                : (isFadeMode && !_d.isTag && !isNodeActive && !isSpecMarked));
+
+        // 4. Set the Color
+        var _color;
+        var isSpecVisitBody = Boolean(GexfJS.params.specialtyLocusVisitActive);
+        var _specEvBodyCol = (isSpecVisitBody && GexfJS.params.specialtyLocusColor) ? GexfJS.params.specialtyLocusColor : null;
+        var _nodeHlCol = GexfJS.params.highlightColorOverride || _specEvBodyCol || "#d500f9";
+        var _nodeHlSoft = hexToRgbaStr(_nodeHlCol, 0.55) || "#e580ff";
+        if (isSpecVisitBody && isSpecMarked) {
+            // Preserve clean inner fill during Specialty Locus card browsing so dashed category rings & pips stand out without purple interference
+            if (GexfJS.params.locusSpotlightActive && !isNodeSpotlighted) {
+                _color = "#cfd8dc";
+            } else if (GexfJS.params.pinnedElements && GexfJS.params.pinnedElements['n_' + _d.id]) {
+                _color = GexfJS.params.pinnedElements['n_' + _d.id];
+            } else {
+                _color = GexfJS.params.muteDefaultColors ? "rgba(180,180,180,0.85)" : _d.color.base;
+            }
+        }
+        else if (GexfJS.params.locusSpotlightActive) {
+            if (isNodeSpotlighted) {
+                if (spotNode.hasEvent && !spotNode.hasRef) {
+                    _color = isSpotInLocus ? _nodeHlCol : _nodeHlSoft;
+                } else if (spotNode.hasRef && !spotNode.hasEvent) {
+                    _color = isSpotInLocus ? "#0288d1" : "#64b5f6";
+                } else {
+                    // Shared by both spotlighted Event and Reference contigs: fill Blue, draw Highlight half-disc below
+                    _color = isSpotInLocus ? "#0288d1" : "#64b5f6";
+                }
+            } else if (isNodeActive || isSpecMarked) {
+                // Unvisited locus node or specialty-marked node: visible muted slate grey (or base color if specialty-marked)
+                _color = isSpecMarked ? (GexfJS.params.muteDefaultColors ? "#cfd8dc" : _d.color.base) : "#cfd8dc";
+            } else {
+                _color = "rgba(195,203,210,0.25)";
+            }
+        }
+        else if (isAnchorNode && !isFocalNode) {
+            // Flanking conserved anchor node: keep native conservation fill (or soft emerald tint if muted)
+            _color = GexfJS.params.muteDefaultColors ? "#81c784" : _d.color.base;
+        }
+        else if (GexfJS.params.pinnedElements && GexfJS.params.pinnedElements['n_' + _d.id]) {
+            // 1. Pinned color always wins
+            _color = (isFocalNode && GexfJS.params.highlightColorOverride)
+                ? GexfJS.params.highlightColorOverride
+                : GexfJS.params.pinnedElements['n_' + _d.id];
+        }
+        else if (isFadeMode && !shouldBeGrey) {
+            // 2. Node is actively highlighted (e.g. focal phenomenon node or specialty-marked node)
+            if (isFocalNode && GexfJS.params.highlightColorOverride) {
+                _color = GexfJS.params.highlightColorOverride;
+            } else if (isSpecMarked && !isNodeActive && GexfJS.params.muteDefaultColors) {
+                _color = specMarker.primaryColor || "#d32f2f";
+            } else {
+                _color = GexfJS.params.muteDefaultColors ? "#d500f9" : _d.color.base;
+            }
+        }
+        else {
+            // 3. Background / Default State (It is not highlighted)
+            var baseNodeColor = GexfJS.params.muteDefaultColors ? "rgba(180,180,180,0.8)" : _d.color.base;
+            var grisNodeColor = GexfJS.params.muteDefaultColors ? "rgba(100,100,100,0.22)" : _d.color.gris;
+            _color = ( shouldBeGrey ? grisNodeColor : baseNodeColor );
+        }
+
+        GexfJS.ctxGraphe.fillStyle = _color;
+        GexfJS.ctxGraphe.beginPath();
+        GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r , 0 , Math.PI*2 , true );
+        GexfJS.ctxGraphe.closePath();
+        GexfJS.ctxGraphe.fill();
+
+        // If shared by both Event and Reference spotlighted contigs, fill left half in Highlight color and right half in Ocean Blue
+        if (GexfJS.params.locusSpotlightActive && !(isSpecVisitBody && isSpecMarked) && spotNode && spotNode.hasEvent && spotNode.hasRef) {
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.fillStyle = isSpotInLocus ? _nodeHlCol : _nodeHlSoft;
+            GexfJS.ctxGraphe.beginPath();
+            GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r , Math.PI * 0.5 , Math.PI * 1.5 , false );
+            GexfJS.ctxGraphe.closePath();
+            GexfJS.ctxGraphe.fill();
+            GexfJS.ctxGraphe.restore();
+        }
+
+        // 5. Draw role halo ring for focal vs. flanking anchor nodes (skip solid inner rings on specialty-marked nodes so dashed class rings stay crisp)
+        var hasInnerRoleRing = false;
+        if (isAnchorNode && !isFocalNode && !isSpecMarked) {
+            hasInnerRoleRing = true;
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.lineWidth = Math.max(2.4, _d.coords.real.r * 0.30);
+            GexfJS.ctxGraphe.strokeStyle = (GexfJS.params.locusSpotlightActive && !isNodeSpotlighted) ? "#90a4ae" : "#2e7d32";
+            GexfJS.ctxGraphe.beginPath();
+            GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r + 1.6 , 0 , Math.PI*2 , true );
+            GexfJS.ctxGraphe.closePath();
+            GexfJS.ctxGraphe.stroke();
+            GexfJS.ctxGraphe.restore();
+        } else if (isFocalNode && !isSpecMarked && !isSpecVisitBody) {
+            hasInnerRoleRing = true;
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.lineWidth = Math.max(1.8, _d.coords.real.r * 0.22);
+            var ringCol = GexfJS.params.highlightColorOverride || "#6a1b9a";
+            if (GexfJS.params.locusSpotlightActive) {
+                if (!isNodeSpotlighted) ringCol = "#90a4ae";
+                else if (spotNode.hasRef && !spotNode.hasEvent) ringCol = "#01579b";
+            }
+            GexfJS.ctxGraphe.strokeStyle = ringCol;
+            GexfJS.ctxGraphe.beginPath();
+            GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r + 1.0 , 0 , Math.PI*2 , true );
+            GexfJS.ctxGraphe.closePath();
+            GexfJS.ctxGraphe.stroke();
+            GexfJS.ctxGraphe.restore();
+        } else if (GexfJS.params.locusSpotlightActive && isNodeSpotlighted && !isSpotInLocus && !isSpecMarked) {
+            hasInnerRoleRing = true;
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.lineWidth = Math.max(1.2, _d.coords.real.r * 0.16);
+            GexfJS.ctxGraphe.strokeStyle = (spotNode.hasRef && !spotNode.hasEvent) ? "rgba(2, 119, 189, 0.65)" : (hexToRgbaStr(_nodeHlCol, 0.65) || "rgba(142, 36, 170, 0.65)");
+            GexfJS.ctxGraphe.beginPath();
+            GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r + 0.6 , 0 , Math.PI*2 , true );
+            GexfJS.ctxGraphe.closePath();
+            GexfJS.ctxGraphe.stroke();
+            GexfJS.ctxGraphe.restore();
+        }
+
+        return hasInnerRoleRing;
+    };
+
+    // Pass 1: Draw unmarked / non-active background nodes first so foreground highlights & specialty beacons are never occluded when zoomed out
+    var _foregroundNodes = [];
+    var _deferredSpecMarkers = [];
     for (var i in GexfJS.graph.nodeList) {
         var _d = GexfJS.graph.nodeList[i];
         if (_d.visible && _d.withinFrame) {
             if (i != _centralNode) {
+                var _iNum = parseInt(i, 10);
                 _d.coords.real = ( ( GexfJS.params.useLens && GexfJS.mousePosition ) ? calcCoord( GexfJS.mousePosition.x , GexfJS.mousePosition.y , _d.coords.actual ) : _d.coords.actual );
-                
-                // 1. Is this node connected to an active edge?
-                _d.isTag = ( _tagsMisEnValeur.indexOf(parseInt(i)) != -1 );
+                _d.isTag = ( _tagsMisEnValeur.indexOf(_iNum) != -1 );
 
-                // 2. Is this node a focal active node, a flanking conserved anchor node, or a marked specialty gene node?
-                var isFocalNode = Boolean(GexfJS.params.activeNodes && GexfJS.params.activeNodes[_d.id]);
-                var isAnchorNode = Boolean(GexfJS.params.anchorNodes && GexfJS.params.anchorNodes[_d.id]);
-                var isNodeActive = isFocalNode || isAnchorNode;
-                var spotNode = (GexfJS.params.locusSpotlightActive && GexfJS.params.locusNodeSpotlight) ? GexfJS.params.locusNodeSpotlight[_d.id] : null;
-                var isNodeSpotlighted = Boolean(spotNode && (spotNode.hasEvent || spotNode.hasRef));
-                var isSpotInLocus = Boolean(spotNode && spotNode.inLocus !== false);
-                var specMarker = (hasSpecialtyMarkers && GexfJS.params.specialtyNodeMarkers) ? GexfJS.params.specialtyNodeMarkers[_d.id] : null;
-                var isSpecMarked = Boolean(specMarker && specMarker.colors && specMarker.colors.length > 0);
+                var _isFgActive = Boolean((GexfJS.params.activeNodes && GexfJS.params.activeNodes[_d.id]) || (GexfJS.params.anchorNodes && GexfJS.params.anchorNodes[_d.id]));
+                var _spotCheck = (GexfJS.params.locusSpotlightActive && GexfJS.params.locusNodeSpotlight) ? GexfJS.params.locusNodeSpotlight[_d.id] : null;
+                var _isFgSpot = Boolean(_spotCheck && (_spotCheck.hasEvent || _spotCheck.hasRef));
+                var _specCheck = (hasSpecialtyMarkers && GexfJS.params.specialtyNodeMarkers) ? GexfJS.params.specialtyNodeMarkers[_d.id] : null;
+                var _isFgSpec = Boolean(_specCheck && _specCheck.colors && _specCheck.colors.length > 0);
 
-                // 3. Should it be grey? 
-                var shouldBeGrey = GexfJS.params.locusSpotlightActive
-                    ? (!isNodeSpotlighted && !isSpecMarked)
-                    : (specFadeOnly
-                        ? (!_d.isTag && !isSpecMarked)
-                        : (isFadeMode && !_d.isTag && !isNodeActive && !isSpecMarked));
-
-                // 4. Set the Color
-                var _color;
-                var _nodeHlCol = GexfJS.params.highlightColorOverride || "#d500f9";
-                var _nodeHlSoft = GexfJS.params.highlightColorOverride ? hexToRgbaStr(GexfJS.params.highlightColorOverride, 0.55) : "#e580ff";
-                if (GexfJS.params.locusSpotlightActive) {
-                    if (isNodeSpotlighted) {
-                        if (spotNode.hasEvent && !spotNode.hasRef) {
-                            _color = isSpotInLocus ? _nodeHlCol : _nodeHlSoft;
-                        } else if (spotNode.hasRef && !spotNode.hasEvent) {
-                            _color = isSpotInLocus ? "#0288d1" : "#64b5f6";
-                        } else {
-                            // Shared by both spotlighted Event and Reference contigs: fill Blue, draw Highlight half-disc below
-                            _color = isSpotInLocus ? "#0288d1" : "#64b5f6";
-                        }
-                    } else if (isNodeActive || isSpecMarked) {
-                        // Unvisited locus node or specialty-marked node: visible muted slate grey (or base color if specialty-marked)
-                        _color = isSpecMarked ? (GexfJS.params.muteDefaultColors ? "#cfd8dc" : _d.color.base) : "#cfd8dc";
-                    } else {
-                        _color = "rgba(195,203,210,0.25)";
-                    }
-                }
-                else if (isAnchorNode && !isFocalNode) {
-                    // Flanking conserved anchor node: keep native conservation fill (or soft emerald tint if muted)
-                    _color = GexfJS.params.muteDefaultColors ? "#81c784" : _d.color.base;
-                }
-                else if (GexfJS.params.pinnedElements && GexfJS.params.pinnedElements['n_' + _d.id]) {
-                    // 1. Pinned color always wins
-                    _color = (isFocalNode && GexfJS.params.highlightColorOverride)
-                        ? GexfJS.params.highlightColorOverride
-                        : GexfJS.params.pinnedElements['n_' + _d.id];
-                }
-                else if (isFadeMode && !shouldBeGrey) {
-                    // 2. Node is actively highlighted (e.g. focal phenomenon node or specialty-marked node)
-                    if (isFocalNode && GexfJS.params.highlightColorOverride) {
-                        _color = GexfJS.params.highlightColorOverride;
-                    } else if (isSpecMarked && !isNodeActive && GexfJS.params.muteDefaultColors) {
-                        _color = specMarker.primaryColor || "#d32f2f";
-                    } else {
-                        _color = GexfJS.params.muteDefaultColors ? "#d500f9" : _d.color.base;
-                    }
-                }
-                else {
-                    // 3. Background / Default State (It is not highlighted)
-                    var baseNodeColor = GexfJS.params.muteDefaultColors ? "rgba(180,180,180,0.8)" : _d.color.base;
-                    var grisNodeColor = GexfJS.params.muteDefaultColors ? "rgba(100,100,100,0.22)" : _d.color.gris;
-                    _color = ( shouldBeGrey ? grisNodeColor : baseNodeColor );
-                }
-                
-                GexfJS.ctxGraphe.fillStyle = _color;
-                GexfJS.ctxGraphe.beginPath();
-                GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r , 0 , Math.PI*2 , true );
-                GexfJS.ctxGraphe.closePath();
-                GexfJS.ctxGraphe.fill();
-
-                // If shared by both Event and Reference spotlighted contigs, fill left half in Highlight color and right half in Ocean Blue
-                if (GexfJS.params.locusSpotlightActive && spotNode && spotNode.hasEvent && spotNode.hasRef) {
-                    GexfJS.ctxGraphe.save();
-                    GexfJS.ctxGraphe.fillStyle = isSpotInLocus ? _nodeHlCol : _nodeHlSoft;
-                    GexfJS.ctxGraphe.beginPath();
-                    GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r , Math.PI * 0.5 , Math.PI * 1.5 , false );
-                    GexfJS.ctxGraphe.closePath();
-                    GexfJS.ctxGraphe.fill();
-                    GexfJS.ctxGraphe.restore();
-                }
-
-                // 5. Draw role halo ring for focal vs. flanking anchor nodes (or subtle continuation ring outside locus)
-                var hasInnerRoleRing = false;
-                if (isAnchorNode && !isFocalNode) {
-                    hasInnerRoleRing = true;
-                    GexfJS.ctxGraphe.save();
-                    GexfJS.ctxGraphe.lineWidth = Math.max(2.4, _d.coords.real.r * 0.30);
-                    GexfJS.ctxGraphe.strokeStyle = (GexfJS.params.locusSpotlightActive && !isNodeSpotlighted) ? "#90a4ae" : "#2e7d32";
-                    GexfJS.ctxGraphe.beginPath();
-                    GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r + 1.6 , 0 , Math.PI*2 , true );
-                    GexfJS.ctxGraphe.closePath();
-                    GexfJS.ctxGraphe.stroke();
-                    GexfJS.ctxGraphe.restore();
-                } else if (isFocalNode) {
-                    hasInnerRoleRing = true;
-                    GexfJS.ctxGraphe.save();
-                    GexfJS.ctxGraphe.lineWidth = Math.max(1.8, _d.coords.real.r * 0.22);
-                    var ringCol = GexfJS.params.highlightColorOverride || "#6a1b9a";
-                    if (GexfJS.params.locusSpotlightActive) {
-                        if (!isNodeSpotlighted) ringCol = "#90a4ae";
-                        else if (spotNode.hasRef && !spotNode.hasEvent) ringCol = "#01579b";
-                    }
-                    GexfJS.ctxGraphe.strokeStyle = ringCol;
-                    GexfJS.ctxGraphe.beginPath();
-                    GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r + 1.0 , 0 , Math.PI*2 , true );
-                    GexfJS.ctxGraphe.closePath();
-                    GexfJS.ctxGraphe.stroke();
-                    GexfJS.ctxGraphe.restore();
-                } else if (GexfJS.params.locusSpotlightActive && isNodeSpotlighted && !isSpotInLocus) {
-                    hasInnerRoleRing = true;
-                    GexfJS.ctxGraphe.save();
-                    GexfJS.ctxGraphe.lineWidth = Math.max(1.2, _d.coords.real.r * 0.16);
-                    GexfJS.ctxGraphe.strokeStyle = (spotNode.hasRef && !spotNode.hasEvent) ? "rgba(2, 119, 189, 0.65)" : "rgba(142, 36, 170, 0.65)";
-                    GexfJS.ctxGraphe.beginPath();
-                    GexfJS.ctxGraphe.arc( _d.coords.real.x , _d.coords.real.y , _d.coords.real.r + 0.6 , 0 , Math.PI*2 , true );
-                    GexfJS.ctxGraphe.closePath();
-                    GexfJS.ctxGraphe.stroke();
-                    GexfJS.ctxGraphe.restore();
-                }
-
-                // 6. Draw orthogonal Specialty Gene outer marker ring & diamond pip badge
-                if (isSpecMarked) {
-                    drawSpecialtyMarker(GexfJS.ctxGraphe, _d.coords.real.x, _d.coords.real.y, _d.coords.real.r, specMarker, hasInnerRoleRing);
+                if (_isFgActive || _isFgSpot || _isFgSpec || _d.isTag) {
+                    _foregroundNodes.push({ node: _d, idx: _iNum, spec: _isFgSpec ? _specCheck : null, isActive: _isFgActive || _isFgSpot });
+                } else {
+                    drawSingleNodeBody(_d, _iNum);
                 }
             }
         }
+    }
+
+    // Pass 2: Draw foreground active/anchor/spotlighted/specialty node bodies
+    for (var fgIdx = 0; fgIdx < _foregroundNodes.length; fgIdx++) {
+        var fgItem = _foregroundNodes[fgIdx];
+        var fgHasRing = drawSingleNodeBody(fgItem.node, fgItem.idx);
+        if (fgItem.spec) {
+            _deferredSpecMarkers.push({
+                x: fgItem.node.coords.real.x,
+                y: fgItem.node.coords.real.y,
+                r: fgItem.node.coords.real.r,
+                spec: fgItem.spec,
+                hasRing: fgHasRing,
+                preserveFill: fgItem.isActive
+            });
+        }
+    }
+
+    // Pass 3: Draw Specialty Gene dotted rings / zoomed-out beacons & diamond pips on top of all node circles
+    for (var smIdx = 0; smIdx < _deferredSpecMarkers.length; smIdx++) {
+        var sm = _deferredSpecMarkers[smIdx];
+        drawSpecialtyMarker(GexfJS.ctxGraphe, sm.x, sm.y, sm.r, sm.spec, sm.hasRing, sm.preserveFill);
     }
     
     var _thresh = (typeof GexfJS.params.textDisplayThreshold === "number" && !isNaN(GexfJS.params.textDisplayThreshold))
@@ -1554,7 +1673,16 @@ function traceMap() {
     var _showLeaders = (GexfJS.params.showLabelLeaders !== false);
 
     if (_centralNode != -1) {
-        var defaultDncBase = GexfJS.params.muteDefaultColors ? "rgba(180,180,180,0.8)" : _dnc.color.base;
+        var isDncActive = Boolean(GexfJS.params.activeNodes && GexfJS.params.activeNodes[_dnc.id]);
+        var dncPinned = (GexfJS.params.pinnedElements && GexfJS.params.pinnedElements['n_' + _dnc.id]) ? GexfJS.params.pinnedElements['n_' + _dnc.id] : null;
+        var defaultDncBase;
+        if (dncPinned) {
+            defaultDncBase = (isDncActive && GexfJS.params.highlightColorOverride) ? GexfJS.params.highlightColorOverride : dncPinned;
+        } else if (isDncActive) {
+            defaultDncBase = GexfJS.params.highlightColorOverride || (GexfJS.params.muteDefaultColors ? "#d500f9" : _dnc.color.base);
+        } else {
+            defaultDncBase = GexfJS.params.muteDefaultColors ? "rgba(180,180,180,0.8)" : _dnc.color.base;
+        }
         GexfJS.ctxGraphe.fillStyle = defaultDncBase;
         GexfJS.ctxGraphe.beginPath();
         GexfJS.ctxGraphe.arc( _dnc.coords.real.x , _dnc.coords.real.y , _dnc.coords.real.r , 0 , Math.PI*2 , true );
@@ -1586,8 +1714,11 @@ function traceMap() {
                                 ? (!_d.isTag && !isSpecLbl)
                                 : (isFadeMode && !_d.isTag && !isActiveLbl && !isSpecLbl));
 
-                        // Suppress background node labels when focused on a single locus to avoid clutter
-                        if (GexfJS.params.focusLocusActive && !isActiveLbl && !isSpecLbl) {
+                        // Suppress background node labels when focused on a single phenomenon locus to avoid clutter,
+                        // EXCEPT when visiting a Specialty Gene locus where surrounding neighborhood gene labels provide essential genomic context.
+                        var isSpecVisitStd = Boolean(GexfJS.params.specialtyLocusVisitActive);
+                        var inFocusedStd = _hasFocusedLocusNodeSet ? Boolean(GexfJS.params.focusedLocusNodes[_d.id]) : isActiveLbl;
+                        if (GexfJS.params.focusLocusActive && !isSpecVisitStd && !inFocusedStd && !isSpecLbl) {
                             continue;
                         }
 
@@ -1603,8 +1734,9 @@ function traceMap() {
                             }
                         }
 
-                        if (_fs > _thresh) {
-                            var finalFs = Math.max(9, Math.floor(_fs * (GexfJS.params.labelSizeFactor || 1.0)));
+                        var _effThreshStd = isSpecVisitStd ? ((inFocusedStd || isSpecLbl) ? 2.5 : Math.min(_thresh, 6.0)) : _thresh;
+                        if (_fs > _effThreshStd) {
+                            var finalFs = Math.max(isSpecVisitStd ? 10 : 9, Math.floor(_fs * (GexfJS.params.labelSizeFactor || 1.0)));
                             GexfJS.ctxGraphe.font = (((isActiveLbl || isSpecLbl) && !shouldBeGreyLbl) ? "bold " : "") + finalFs + "px Arial";
                             GexfJS.ctxGraphe.textAlign = "center";
                             GexfJS.ctxGraphe.textBaseline = "middle";
@@ -1620,15 +1752,17 @@ function traceMap() {
                             var hasCenterBadgeStd = Boolean(GexfJS.params.cnvNodeBadges && GexfJS.params.cnvNodeBadges[_d.id]);
                             var stdLblY = hasCenterBadgeStd ? (_d.coords.real.y + _d.coords.real.r + finalFs * 0.65 + 2) : _d.coords.real.y;
 
-                            if ((isActiveLbl || isSpecLbl) && isFadeMode && !shouldBeGreyLbl) {
+                            if (((isActiveLbl || isSpecLbl) && isFadeMode && !shouldBeGreyLbl) || (isSpecVisitStd && shouldBeGreyLbl)) {
                                 GexfJS.ctxGraphe.fillStyle = _lblHaloCol;
                                 GexfJS.ctxGraphe.fillText(lblText, _d.coords.real.x - 1, stdLblY);
                                 GexfJS.ctxGraphe.fillText(lblText, _d.coords.real.x + 1, stdLblY);
                                 GexfJS.ctxGraphe.fillText(lblText, _d.coords.real.x, stdLblY - 1);
                                 GexfJS.ctxGraphe.fillText(lblText, _d.coords.real.x, stdLblY + 1);
-                                if (_lblOverride) {
+                                if (shouldBeGreyLbl && isSpecVisitStd) {
+                                    GexfJS.ctxGraphe.fillStyle = _lblOverride ? hexToRgbaStr(_lblOverride, 0.82) : "rgba(51, 65, 85, 0.86)";
+                                } else if (_lblOverride) {
                                     GexfJS.ctxGraphe.fillStyle = _lblOverride;
-                                } else if (isSpecLbl && !isActiveLbl) {
+                                } else if (isSpecLbl && (!isActiveLbl || isSpecVisitStd)) {
                                     GexfJS.ctxGraphe.fillStyle = specLblObj.primaryColor || "#b71c1c";
                                 } else if (GexfJS.params.locusSpotlightActive && spotNodeLbl) {
                                     GexfJS.ctxGraphe.fillStyle = (spotNodeLbl.hasRef && !spotNodeLbl.hasEvent) ? "#01579b" : (GexfJS.params.highlightColorOverride || "#38006b");
@@ -1686,7 +1820,8 @@ function traceMap() {
                         ? !isSpecL
                         : (hasActiveNodes && !isImportantL));
 
-                if (!layoutShouldGrey || (!hasActiveNodes && !specFadeOnly)) {
+                var isSpecVisitL = Boolean(GexfJS.params.specialtyLocusVisitActive);
+                if (!layoutShouldGrey || isSpecVisitL || (!hasActiveNodes && !specFadeOnly)) {
                     obstacleCircles.push({
                         idx: nIdx,
                         x: nd.coords.real.x,
@@ -1696,7 +1831,9 @@ function traceMap() {
                 }
 
                 var baseRawFs = nd.coords.real.r * _textSizeFactor;
-                var baseEligible = (!GexfJS.params.focusLocusActive || isImportantL) && (baseRawFs > _thresh);
+                var inFocusedL = _hasFocusedLocusNodeSet ? Boolean(GexfJS.params.focusedLocusNodes[nd.id]) : isActiveL;
+                var effThreshL = isSpecVisitL ? ((inFocusedL || isSpecL) ? 2.5 : Math.min(_thresh, 6.0)) : _thresh;
+                var baseEligible = (!GexfJS.params.focusLocusActive || isSpecVisitL || inFocusedL || isSpecL) && (baseRawFs > effThreshL);
                 if (!baseEligible && !isCentral) {
                     continue;
                 }
@@ -1708,7 +1845,8 @@ function traceMap() {
                         ? (!nd.isTag && !isSpecL)
                         : (isFadeMode && !nd.isTag && !isImportantL)));
 
-                var layoutFs = Math.max(9, Math.floor((baseEligible ? baseRawFs : (Math.max(_thresh + 2, baseRawFs) + 2)) * (GexfJS.params.labelSizeFactor || 1.0)));
+                var minLblFs = isSpecVisitL ? 10 : 9;
+                var layoutFs = Math.max(minLblFs, Math.floor((baseEligible ? baseRawFs : (Math.max(_thresh + 2, baseRawFs) + 2)) * (GexfJS.params.labelSizeFactor || 1.0)));
                 var layoutBold = (isImportantL && !layoutShouldGrey);
                 var layoutFont = (layoutBold ? "bold " : "") + layoutFs + "px Arial";
 
@@ -1726,11 +1864,11 @@ function traceMap() {
 
                 var fillCol = _lblBaseCol;
                 var leaderCol = "rgba(100,116,139,0.52)";
-                var useStrongHalo = isCentral || (isImportantL && (isFadeMode || isSpecL) && !shouldGreyL);
+                var useStrongHalo = isCentral || isSpecVisitL || (isImportantL && (isFadeMode || isSpecL) && !shouldGreyL);
                 if (isCentral) {
                     fillCol = _lblBaseCol;
                     leaderCol = _lblOverride ? hexToRgbaStr(_lblOverride, 0.85) : "rgba(30,41,59,0.85)";
-                } else if (isSpecL && !isActiveL && !shouldGreyL) {
+                } else if (isSpecL && (!isActiveL || isSpecVisitL) && !shouldGreyL) {
                     fillCol = _lblOverride || (specNodeL.primaryColor || "#b71c1c");
                     leaderCol = hexToRgbaStr(fillCol, 0.58);
                 } else if (isActiveL && isFadeMode && !shouldGreyL) {
@@ -1743,8 +1881,13 @@ function traceMap() {
                     }
                     leaderCol = hexToRgbaStr(fillCol, 0.52);
                 } else if (shouldGreyL) {
-                    fillCol = isImportantL ? "rgba(110,120,130,0.65)" : "rgba(130,130,130,0.32)";
-                    leaderCol = "rgba(148,163,184,0.22)";
+                    if (isSpecVisitL) {
+                        fillCol = _lblOverride ? hexToRgbaStr(_lblOverride, 0.82) : "rgba(51, 65, 85, 0.86)";
+                        leaderCol = "rgba(100, 116, 139, 0.45)";
+                    } else {
+                        fillCol = isImportantL ? "rgba(110,120,130,0.65)" : "rgba(130,130,130,0.32)";
+                        leaderCol = "rgba(148,163,184,0.22)";
+                    }
                 } else {
                     fillCol = ((nIdx != GexfJS.params.activeNode) && _tagsMisEnValeur.length && ((!nd.isTag) || (_centralNode != -1))) ? _lblDimCol : _lblBaseCol;
                     leaderCol = _lblOverride ? hexToRgbaStr(_lblOverride, 0.45) : "rgba(100,116,139,0.48)";
@@ -2194,6 +2337,27 @@ function traceMap() {
     }
     
     GexfJS.ctxMini.putImageData(GexfJS.imageMini, 0, 0);
+    if (hasSpecialtyMarkers && GexfJS.params.specialtyNodeMarkers) {
+        GexfJS.ctxMini.save();
+        for (var smNid in GexfJS.params.specialtyNodeMarkers) {
+            var smEntry = GexfJS.params.specialtyNodeMarkers[smNid];
+            if (!smEntry || !smEntry.colors || !smEntry.colors.length) continue;
+            var smNIdx = (typeof smEntry.nodeIndex === "number") ? smEntry.nodeIndex : GexfJS.graph.nodeIndexById.indexOf(String(smNid));
+            var smNode = (smNIdx >= 0) ? GexfJS.graph.nodeList[smNIdx] : null;
+            if (!smNode || smNode.filteredOut || !smNode.coords || !smNode.coords.base) continue;
+            var mx = smNode.coords.base.x * GexfJS.overviewScale;
+            var my = smNode.coords.base.y * GexfJS.overviewScale;
+            GexfJS.ctxMini.fillStyle = smEntry.primaryColor || smEntry.colors[0];
+            GexfJS.ctxMini.strokeStyle = "#ffffff";
+            GexfJS.ctxMini.lineWidth = 0.9;
+            GexfJS.ctxMini.beginPath();
+            GexfJS.ctxMini.arc(mx, my, 2.5, 0, Math.PI * 2, true);
+            GexfJS.ctxMini.closePath();
+            GexfJS.ctxMini.fill();
+            GexfJS.ctxMini.stroke();
+        }
+        GexfJS.ctxMini.restore();
+    }
     var _r = GexfJS.overviewScale / GexfJS.echelleGenerale,
         _x = - _r * GexfJS.decalageX,
         _y = - _r * GexfJS.decalageY,
