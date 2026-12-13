@@ -138,10 +138,32 @@
 #lensButton:hover { background-position: -36px 0; }
 #lensButton.off { background-position: 0 0; }
 #lensButton.off:hover { background-position: -108px 0; }
-#edgesButton { background-position: -72px -36px; }
+#edgesButton { position: relative; background-position: -72px -36px; }
 #edgesButton:hover { background-position: -36px -36px; }
 #edgesButton.off { background-position: 0 -36px; }
 #edgesButton.off:hover { background-position: -108px -36px; }
+#edgesButton.intra-only {
+    box-shadow: 0 0 0 2px #1565c0;
+    border-radius: 7px;
+    background-color: rgba(21, 101, 192, 0.10);
+}
+#edgesButton.intra-only::after {
+    content: "||";
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    padding: 0 3px;
+    height: 13px;
+    line-height: 12px;
+    font-size: 8.5px;
+    font-weight: 800;
+    letter-spacing: -0.5px;
+    color: #ffffff;
+    background: #1565c0;
+    border-radius: 4px;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+    pointer-events: none;
+}
 
 #zoomSlider {
     background:#fff; border:1px solid #aaa; height: 120px; margin: 0 auto;

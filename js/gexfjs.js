@@ -28,7 +28,12 @@ var GexfJS = {
         nodeSizeFactor: 10,  // From 1. Let's make nodes 10x bigger.
         edgeWidthFactor: 5,   // From 1. Let's make edges 5x bigger.
         textDisplayThreshold: 12, // Add this: Don't draw labels unless nodes are big enough
-        showEdgeArrows: true
+        showEdgeArrows: true,
+        hideCrossRepliconEdges: false,
+        minConservationPct: 0,
+        selectTool: "box",
+        brushRadius: 22,
+        brushEraseMode: false
     },
     oldParams : {},
     minZoom : -3,
@@ -373,6 +378,108 @@ function updateWorkspaceBounds() {
     }
 }
 
+function collectNodesAlongBrushSegment(x1, y1, x2, y2, radius) {
+    if (!GexfJS.graph || !GexfJS.graph.nodeList) return;
+    if (!GexfJS.brushHitMap) GexfJS.brushHitMap = {};
+    if (!GexfJS.brushHitList) GexfJS.brushHitList = [];
+    var r = Math.max(4, radius || 22);
+    var minX = Math.min(x1, x2) - r;
+    var maxX = Math.max(x1, x2) + r;
+    var minY = Math.min(y1, y2) - r;
+    var maxY = Math.max(y1, y2) + r;
+    var dx = x2 - x1;
+    var dy = y2 - y1;
+    var lenSq = dx * dx + dy * dy;
+    var nList = GexfJS.graph.nodeList;
+    for (var i = 0; i < nList.length; i++) {
+        if (GexfJS.brushHitMap[i]) continue;
+        var _d = nList[i];
+        if (!_d || !_d.visible || _d.filteredOut || !_d.coords || !_d.coords.actual) continue;
+        var _c = _d.coords.actual;
+        var nr = Math.max(1.5, _c.r || 0);
+        if (_c.x + nr < minX || _c.x - nr > maxX || _c.y + nr < minY || _c.y - nr > maxY) continue;
+        var px, py;
+        if (lenSq < 1e-4) {
+            px = x1;
+            py = y1;
+        } else {
+            var t = ((_c.x - x1) * dx + (_c.y - y1) * dy) / lenSq;
+            if (t < 0) t = 0;
+            else if (t > 1) t = 1;
+            px = x1 + t * dx;
+            py = y1 + t * dy;
+        }
+        var ddx = _c.x - px;
+        var ddy = _c.y - py;
+        var thresh = r + nr * 0.65;
+        if (ddx * ddx + ddy * ddy <= thresh * thresh) {
+            GexfJS.brushHitMap[i] = true;
+            GexfJS.brushHitList.push(i);
+        }
+    }
+}
+
+function computeCollinearStrand(seedIdx) {
+    if (!GexfJS.graph || !GexfJS.graph.nodeList || typeof seedIdx !== "number" || seedIdx < 0) return [];
+    var nList = GexfJS.graph.nodeList;
+    var seedNode = nList[seedIdx];
+    if (!seedNode || !seedNode.visible || seedNode.filteredOut) return [];
+
+    var eList = GexfJS.graph.edgeList || [];
+    var hideCross = Boolean(GexfJS.params && GexfJS.params.hideCrossRepliconEdges);
+    var adjMap = {};
+    var visAdj = {};
+    for (var ei = 0; ei < eList.length; ei++) {
+        var e = eList[ei];
+        if (!e || (hideCross && e.isCrossReplicon)) continue;
+        var u = e.source;
+        var v = e.target;
+        if (u === v || u < 0 || v < 0) continue;
+        var nu = nList[u];
+        var nv = nList[v];
+        if (!nu || !nv || nu.filteredOut || nv.filteredOut || !nu.visible || !nv.visible) continue;
+        if (!adjMap[u]) { adjMap[u] = {}; visAdj[u] = []; }
+        if (!adjMap[v]) { adjMap[v] = {}; visAdj[v] = []; }
+        if (!adjMap[u][v]) {
+            adjMap[u][v] = true;
+            visAdj[u].push(v);
+        }
+        if (!adjMap[v][u]) {
+            adjMap[v][u] = true;
+            visAdj[v].push(u);
+        }
+    }
+
+    var seedNbrs = visAdj[seedIdx] || [];
+    if (seedNbrs.length === 0 || seedNbrs.length >= 3) {
+        return [seedIdx];
+    }
+
+    var strandSet = {};
+    strandSet[seedIdx] = true;
+    var strandList = [seedIdx];
+
+    for (var bi = 0; bi < seedNbrs.length; bi++) {
+        var prev = seedIdx;
+        var cur = seedNbrs[bi];
+        while (typeof cur === "number" && !strandSet[cur]) {
+            var curNbrs = visAdj[cur] || [];
+            if (curNbrs.length >= 3) {
+                break;
+            }
+            strandSet[cur] = true;
+            strandList.push(cur);
+            if (curNbrs.length !== 2) {
+                break;
+            }
+            var nxt = (curNbrs[0] === prev) ? curNbrs[1] : curNbrs[0];
+            prev = cur;
+            cur = nxt;
+        }
+    }
+    return strandList;
+}
+
 function finalizeBoxSelection() {
     if (GexfJS.boxSelecting && GexfJS.mouseHasMoved && GexfJS.selectionBox && GexfJS.graph) {
         var sb = GexfJS.selectionBox;
@@ -390,30 +497,89 @@ function finalizeBoxSelection() {
                 }
             }
         }
-        if (window.onBoxSelectNodes) {
+        var boxMode = GexfJS.boxSelectSubtract ? "subtract" : (GexfJS.boxSelectAdditive ? "add" : "replace");
+        if (window.onModifyNodeSelection) {
+            window.onModifyNodeSelection(boxedIndices, boxMode);
+        } else if (window.onBoxSelectNodes) {
             window.onBoxSelectNodes(boxedIndices, Boolean(GexfJS.boxSelectAdditive));
         }
+        GexfJS.suppressNextClick = true;
     }
     GexfJS.boxSelecting = false;
     GexfJS.boxSelectAdditive = false;
+    GexfJS.boxSelectSubtract = false;
     GexfJS.selectionBox = null;
     if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
+}
+
+function finalizeBrushSelection() {
+    if (GexfJS.brushSelecting) {
+        var hitList = Array.isArray(GexfJS.brushHitList) ? GexfJS.brushHitList.slice() : [];
+        var brushMode = GexfJS.brushIsErase ? "subtract" : "add";
+        if (hitList.length > 0) {
+            if (window.onModifyNodeSelection) {
+                window.onModifyNodeSelection(hitList, brushMode);
+            } else if (window.onBoxSelectNodes) {
+                window.onBoxSelectNodes(hitList, true);
+            }
+        }
+        GexfJS.suppressNextClick = true;
+    }
+    GexfJS.brushSelecting = false;
+    GexfJS.brushIsErase = false;
+    GexfJS.brushHitMap = null;
+    GexfJS.brushHitList = null;
+    GexfJS.brushLastPt = null;
+    if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
+}
+
+function getActiveSelectCursor() {
+    if (GexfJS.spacePanActive) return GexfJS.dragOn ? "grabbing" : "grab";
+    if (GexfJS.params && GexfJS.params.boxSelectMode) {
+        var tool = GexfJS.params.selectTool || "box";
+        if (tool === "strand") {
+            return (GexfJS.params.activeNode != -1) ? "pointer" : "default";
+        }
+        return "crosshair";
+    }
+    return (GexfJS.params && GexfJS.params.activeNode != -1) ? "pointer" : "default";
 }
 
 function startMove(evt) {
     evt.preventDefault();
     var isCarte = (this && this.id === "carte");
-    var isBoxTrigger = isCarte && Boolean((GexfJS.params && GexfJS.params.boxSelectMode) || evt.shiftKey);
-    if (isBoxTrigger) {
+    var isPanOverride = Boolean(GexfJS.spacePanActive || (evt && (evt.button === 1 || evt.button === 2)));
+    var selActive = Boolean(isCarte && !isPanOverride && GexfJS.params && GexfJS.params.boxSelectMode);
+    var curTool = (GexfJS.params && GexfJS.params.selectTool) ? GexfJS.params.selectTool : "box";
+
+    if (selActive && curTool === "brush") {
+        var bOff = $(this).offset();
+        var bmx = evt.pageX - bOff.left;
+        var bmy = evt.pageY - bOff.top;
+        GexfJS.mousePosition = { x: bmx, y: bmy };
+        GexfJS.brushSelecting = true;
+        GexfJS.brushIsErase = Boolean(GexfJS.params.brushEraseMode) !== Boolean(evt.altKey);
+        GexfJS.brushHitMap = {};
+        GexfJS.brushHitList = [];
+        GexfJS.brushLastPt = { x: bmx, y: bmy };
+        GexfJS.boxSelecting = false;
+        GexfJS.selectionBox = null;
+        GexfJS.dragOn = false;
+        collectNodesAlongBrushSegment(bmx, bmy, bmx, bmy, GexfJS.params.brushRadius || 22);
+        if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
+    } else if ((selActive && curTool === "box") || (isCarte && !isPanOverride && evt.shiftKey && (!selActive || curTool !== "strand"))) {
         var off = $(this).offset();
         var mx = evt.pageX - off.left;
         var my = evt.pageY - off.top;
         GexfJS.boxSelecting = true;
-        GexfJS.boxSelectAdditive = Boolean(evt.shiftKey || evt.metaKey || evt.ctrlKey);
+        GexfJS.boxSelectSubtract = Boolean(evt.altKey);
+        GexfJS.boxSelectAdditive = !GexfJS.boxSelectSubtract && Boolean(evt.shiftKey || evt.metaKey || evt.ctrlKey);
         GexfJS.selectionBox = { x1: mx, y1: my, x2: mx, y2: my };
+        GexfJS.brushSelecting = false;
         GexfJS.dragOn = false;
     } else {
         GexfJS.boxSelecting = false;
+        GexfJS.brushSelecting = false;
         GexfJS.selectionBox = null;
         GexfJS.dragOn = true;
     }
@@ -425,20 +591,35 @@ function startMove(evt) {
 }
 
 function endMove(evt) {
-    if (GexfJS.boxSelecting && GexfJS.mouseHasMoved) {
+    if (GexfJS.brushSelecting) {
+        finalizeBrushSelection();
+    } else if (GexfJS.boxSelecting && GexfJS.mouseHasMoved) {
         finalizeBoxSelection();
     } else if (GexfJS.boxSelecting) {
         GexfJS.boxSelecting = false;
         GexfJS.boxSelectAdditive = false;
+        GexfJS.boxSelectSubtract = false;
         GexfJS.selectionBox = null;
         if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
     }
-    document.body.style.cursor = (GexfJS.params && GexfJS.params.boxSelectMode) ? "crosshair" : "default";
     GexfJS.dragOn = false;
+    var nextCur = getActiveSelectCursor();
+    document.body.style.cursor = nextCur;
+    var carteEl = document.getElementById("carte");
+    if (carteEl) carteEl.style.cursor = nextCur;
     GexfJS.mouseHasMoved = false;
 }
 
 function onGraphClick(evt) {
+    if (GexfJS.suppressNextClick) {
+        GexfJS.suppressNextClick = false;
+        return;
+    }
+    if (GexfJS.brushSelecting) {
+        finalizeBrushSelection();
+        endMove();
+        return;
+    }
     if (GexfJS.boxSelecting && GexfJS.mouseHasMoved) {
         finalizeBoxSelection();
         endMove();
@@ -447,9 +628,30 @@ function onGraphClick(evt) {
     if (!GexfJS.mouseHasMoved) {
         GexfJS.boxSelecting = false;
         GexfJS.selectionBox = null;
+
+        if (!GexfJS.spacePanActive && GexfJS.params && GexfJS.params.boxSelectMode && GexfJS.params.selectTool === "strand") {
+            if (GexfJS.params.activeNode != -1) {
+                var strandNodes = computeCollinearStrand(GexfJS.params.activeNode);
+                var sMode = (evt && evt.altKey) ? "subtract" : "toggle";
+                if (window.onModifyNodeSelection) {
+                    window.onModifyNodeSelection(strandNodes, sMode);
+                } else if (window.onBoxSelectNodes) {
+                    window.onBoxSelectNodes(strandNodes, true);
+                }
+                endMove();
+                return;
+            }
+        }
+
         var isAdditive = Boolean(evt && (evt.shiftKey || evt.metaKey || evt.ctrlKey));
         if (isAdditive && GexfJS.params.activeNode != -1 && window.onAdditiveNodeClick) {
             window.onAdditiveNodeClick(GexfJS.params.activeNode);
+            endMove();
+            return;
+        }
+
+        if (evt && evt.altKey && GexfJS.params.activeNode != -1 && window.onModifyNodeSelection) {
+            window.onModifyNodeSelection([GexfJS.params.activeNode], "subtract");
             endMove();
             return;
         }
@@ -493,10 +695,25 @@ function onGraphMove(evt) {
         x : evt.pageX - $(this).offset().left,
         y : evt.pageY - $(this).offset().top
     };
-    if (GexfJS.boxSelecting && GexfJS.selectionBox) {
+    var prevAlt = Boolean(GexfJS.altKeyHeld);
+    GexfJS.altKeyHeld = Boolean(evt.altKey);
+    if (prevAlt !== GexfJS.altKeyHeld && GexfJS.params && GexfJS.params.boxSelectMode) {
+        if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
+    }
+    if (GexfJS.brushSelecting) {
+        document.body.style.cursor = "crosshair";
+        var lastPt = GexfJS.brushLastPt || GexfJS.mousePosition;
+        if (Math.abs(GexfJS.mousePosition.x - lastPt.x) > 1 || Math.abs(GexfJS.mousePosition.y - lastPt.y) > 1) {
+            GexfJS.mouseHasMoved = true;
+        }
+        collectNodesAlongBrushSegment(lastPt.x, lastPt.y, GexfJS.mousePosition.x, GexfJS.mousePosition.y, GexfJS.params.brushRadius || 22);
+        GexfJS.brushLastPt = { x: GexfJS.mousePosition.x, y: GexfJS.mousePosition.y };
+        if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
+    } else if (GexfJS.boxSelecting && GexfJS.selectionBox) {
         document.body.style.cursor = "crosshair";
         GexfJS.selectionBox.x2 = GexfJS.mousePosition.x;
         GexfJS.selectionBox.y2 = GexfJS.mousePosition.y;
+        GexfJS.boxSelectSubtract = Boolean(evt.altKey);
         if (Math.abs(GexfJS.selectionBox.x2 - GexfJS.selectionBox.x1) > 4 ||
             Math.abs(GexfJS.selectionBox.y2 - GexfJS.selectionBox.y1) > 4) {
             GexfJS.mouseHasMoved = true;
@@ -507,7 +724,10 @@ function onGraphMove(evt) {
         GexfJS.mouseHasMoved = true;
     } else {
         GexfJS.params.activeNode = getNodeFromPos(GexfJS.mousePosition);
-        document.body.style.cursor = ( GexfJS.params.activeNode != -1 ? "pointer" : ((GexfJS.params && GexfJS.params.boxSelectMode) ? "crosshair" : "default") );
+        var curStyle = getActiveSelectCursor();
+        document.body.style.cursor = curStyle;
+        var carteNode = document.getElementById("carte");
+        if (carteNode) carteNode.style.cursor = curStyle;
     }
 }
 
@@ -670,17 +890,21 @@ function createGraph(data){
         $(_nodes).each(function() {
             var _n = $(this),
             _pos = _n.find("viz\\:position,position"),
-            _x = _pos.attr("x"),
-            _y = _pos.attr("y");
+            _x = parseFloat(_pos.attr("x") || 0),
+            _y = parseFloat(_pos.attr("y") || 0);
+            if (isNaN(_x)) _x = 0;
+            if (isNaN(_y)) _y = 0;
             _xmin = Math.min(_x, _xmin);
             _xmax = Math.max(_x, _xmax);
             _ymin = Math.min(_y, _ymin);
             _ymax = Math.max(_y, _ymax);
         });
-        
-        var _echelle = Math.min( ( GexfJS.baseWidth - _marge ) / ( _xmax - _xmin ) , ( GexfJS.baseHeight - _marge ) / ( _ymax - _ymin ) );
+        if (_xmin > _xmax) { _xmin = -1; _xmax = 1; _ymin = -1; _ymax = 1; }
+        var _spanX = Math.max(1e-6, _xmax - _xmin);
+        var _spanY = Math.max(1e-6, _ymax - _ymin);
+        var _echelle = Math.min( ( GexfJS.baseWidth - _marge ) / _spanX , ( GexfJS.baseHeight - _marge ) / _spanY );
         var _deltax = ( GexfJS.baseWidth - _echelle * ( _xmin + _xmax ) ) / 2;
-        var _deltay = ( GexfJS.baseHeight - _echelle * ( _ymin + _ymax ) ) / 2;
+        var _deltay = ( GexfJS.baseHeight + _echelle * ( _ymin + _ymax ) ) / 2;
         
         GexfJS.ctxMini.clearRect(0, 0, GexfJS.overviewWidth, GexfJS.overviewHeight);
         
@@ -693,14 +917,17 @@ function createGraph(data){
                     label: _label
                 },
                 _pos = _n.find("viz\\:position,position"),
-                _x = _pos.attr("x"),
-                _y = _pos.attr("y"),
-                _size = _n.find("viz\\:size,size").attr("value"),
+                _x = parseFloat(_pos.attr("x") || 0),
+                _y = parseFloat(_pos.attr("y") || 0),
+                _size = parseFloat(_n.find("viz\\:size,size").attr("value") || 10),
                 _col = _n.find("viz\\:color,color"),
-                _r = _col.attr("r"),
-                _g = _col.attr("g"),
-                _b = _col.attr("b"),
+                _r = _col.attr("r") || "153",
+                _g = _col.attr("g") || "153",
+                _b = _col.attr("b") || "153",
                 _attr = _n.find("attvalue");
+                if (isNaN(_x)) _x = 0;
+                if (isNaN(_y)) _y = 0;
+                if (isNaN(_size) || _size <= 0) _size = 10;
                 _self=this;
                 if(GexfJS.params.colorNodeAttr != null){
                     $(_attr).each( function(i,_f) {
@@ -739,6 +966,9 @@ function createGraph(data){
             _d.genomes = {};
             _d.sequences = {};
             _d.blocks = {};
+            _d.nativeBlock = "";
+            _d.effLayoutBlock = "";
+            _d.genomeConservationPct = 100.0;
             _d.featureIds = [];
             _d.featureIdsLower = [];
             _d.featureMap = null;
@@ -747,6 +977,7 @@ function createGraph(data){
             if (typeof blockAttrId !== "undefined" && _d.attributes[blockAttrId]) {
                 nodeBlockRaw = String(_d.attributes[blockAttrId]).replace(/"/g, '');
                 var bParts = nodeBlockRaw.split(",");
+                _d.nativeBlock = $.trim(bParts[0] || "");
                 for (var bIdx = 0; bIdx < bParts.length; bIdx++) {
                     var bTrim = $.trim(bParts[bIdx]);
                     if (bTrim) _d.blocks[bTrim] = true;
@@ -918,10 +1149,246 @@ function createGraph(data){
                 attributes : _edgeAttrs,
                 hasForwardDir : _hasFwdDir,
                 hasReverseDir : _hasRevDir,
+                isCrossReplicon : false,
                 id : _eid
             });
             GexfJS.graph.edgeLookup[_eid]=GexfJS.graph.edgeList[GexfJS.graph.edgeList.length-1];
         });
+
+        // Precompute effective home replicon block per node and flag cross-replicon edges (Cmd/Ctrl+Click on #edgesButton)
+        (function() {
+            var nList = GexfJS.graph.nodeList;
+            var eList = GexfJS.graph.edgeList;
+            var majorBlocks = {};
+            for (var ni = 0; ni < nList.length; ni++) {
+                var nb = nList[ni].nativeBlock || "";
+                if (nb.indexOf("Block_") === 0) {
+                    majorBlocks[nb] = true;
+                    nList[ni].effLayoutBlock = nb;
+                } else {
+                    nList[ni].effLayoutBlock = "";
+                }
+            }
+            var crossCount = 0;
+            if (Object.keys(majorBlocks).length >= 2) {
+                var nonMajorAdj = {};
+                var majorTouch = {};
+                for (var ei = 0; ei < eList.length; ei++) {
+                    var eo = eList[ei];
+                    var sIdx = eo.source;
+                    var tIdx = eo.target;
+                    if (sIdx < 0 || tIdx < 0 || !nList[sIdx] || !nList[tIdx]) continue;
+                    var sMaj = (nList[sIdx].effLayoutBlock.indexOf("Block_") === 0);
+                    var tMaj = (nList[tIdx].effLayoutBlock.indexOf("Block_") === 0);
+                    if (!sMaj && !tMaj) {
+                        if (!nonMajorAdj[sIdx]) nonMajorAdj[sIdx] = [];
+                        if (!nonMajorAdj[tIdx]) nonMajorAdj[tIdx] = [];
+                        nonMajorAdj[sIdx].push(tIdx);
+                        nonMajorAdj[tIdx].push(sIdx);
+                    } else if (!sMaj && tMaj) {
+                        if (!majorTouch[sIdx]) majorTouch[sIdx] = [];
+                        majorTouch[sIdx].push(tIdx);
+                    } else if (sMaj && !tMaj) {
+                        if (!majorTouch[tIdx]) majorTouch[tIdx] = [];
+                        majorTouch[tIdx].push(sIdx);
+                    }
+                }
+                var visitedNonMaj = {};
+                for (var idx0 = 0; idx0 < nList.length; idx0++) {
+                    if (nList[idx0].effLayoutBlock || visitedNonMaj[idx0]) continue;
+                    var comp = [idx0];
+                    visitedNonMaj[idx0] = true;
+                    for (var qi = 0; qi < comp.length; qi++) {
+                        var cur = comp[qi];
+                        var nbrs = nonMajorAdj[cur];
+                        if (nbrs) {
+                            for (var k = 0; k < nbrs.length; k++) {
+                                var nxt = nbrs[k];
+                                if (!visitedNonMaj[nxt]) {
+                                    visitedNonMaj[nxt] = true;
+                                    comp.push(nxt);
+                                }
+                            }
+                        }
+                    }
+                    var distSumByBlock = {};
+                    var cntByBlock = {};
+                    for (var ci = 0; ci < comp.length; ci++) {
+                        var uIdx = comp[ci];
+                        var touches = majorTouch[uIdx];
+                        if (!touches) continue;
+                        var ux = nList[uIdx].coords.base.x;
+                        var uy = nList[uIdx].coords.base.y;
+                        for (var ti = 0; ti < touches.length; ti++) {
+                            var vIdx = touches[ti];
+                            var bName = nList[vIdx].effLayoutBlock;
+                            var dx = ux - nList[vIdx].coords.base.x;
+                            var dy = uy - nList[vIdx].coords.base.y;
+                            var d = Math.sqrt(dx * dx + dy * dy);
+                            distSumByBlock[bName] = (distSumByBlock[bName] || 0) + d;
+                            cntByBlock[bName] = (cntByBlock[bName] || 0) + 1;
+                        }
+                    }
+                    var bestBlock = "";
+                    var bestMeanDist = Infinity;
+                    var bestCnt = -1;
+                    for (var candB in cntByBlock) {
+                        var cCnt = cntByBlock[candB];
+                        var meanD = distSumByBlock[candB] / cCnt;
+                        if (meanD < bestMeanDist - 1e-6 || (Math.abs(meanD - bestMeanDist) <= 1e-6 && (cCnt > bestCnt || (cCnt === bestCnt && candB < bestBlock)))) {
+                            bestMeanDist = meanD;
+                            bestCnt = cCnt;
+                            bestBlock = candB;
+                        }
+                    }
+                    if (bestBlock) {
+                        for (var cj = 0; cj < comp.length; cj++) {
+                            nList[comp[cj]].effLayoutBlock = bestBlock;
+                        }
+                    }
+                }
+                for (var ej = 0; ej < eList.length; ej++) {
+                    var edgeObj = eList[ej];
+                    var ebS = (nList[edgeObj.source] && nList[edgeObj.source].effLayoutBlock) || "";
+                    var ebT = (nList[edgeObj.target] && nList[edgeObj.target].effLayoutBlock) || "";
+                    if (ebS && ebT && ebS !== ebT) {
+                        edgeObj.isCrossReplicon = true;
+                        crossCount++;
+                    }
+                }
+            }
+            GexfJS.hasCrossRepliconEdges = (crossCount > 0);
+
+            // 4-stop Core Conservation Heatmap (Grey -> Yellow -> Orange -> Red) across Nodes, Edges, and Overview Minimap
+            var conservationRampRgb = function(tVal, isSingleton) {
+                if (isSingleton) {
+                    return { r: 153, g: 158, b: 166, tier: 0, score: 0 };
+                }
+                var t = Math.max(0, Math.min(1, isNaN(tVal) ? 0 : tVal));
+                var cr, cg, cb;
+                if (t <= 0.5) {
+                    var u1 = t * 2.0;
+                    cr = Math.round(229 + (255 - 229) * u1);
+                    cg = Math.round(214 + (127 - 214) * u1);
+                    cb = 0;
+                } else {
+                    var u2 = (t - 0.5) * 2.0;
+                    cr = Math.round(255 + (238 - 255) * u2);
+                    cg = Math.round(127 + (14 - 127) * u2);
+                    cb = Math.round(38 * u2);
+                }
+                return { r: cr, g: cg, b: cb, tier: (t >= 0.65 ? 2 : 1), score: t };
+            };
+
+            var allGenMap = {};
+            for (var gni = 0; gni < nList.length; gni++) {
+                var ngObj = nList[gni].genomes || {};
+                for (var gk in ngObj) { allGenMap[gk] = true; }
+            }
+            for (var gei = 0; gei < eList.length; gei++) {
+                var egObj = eList[gei].genomes || {};
+                for (var egk in egObj) { allGenMap[egk] = true; }
+            }
+            var totalGenCount = Object.keys(allGenMap).length;
+            if (totalGenCount >= 1) {
+                for (var pni = 0; pni < nList.length; pni++) {
+                    var pNode = nList[pni];
+                    var pgc = (pNode.searchMeta && typeof pNode.searchMeta.genomeCount === "number") ? pNode.searchMeta.genomeCount : Object.keys(pNode.genomes || {}).length;
+                    pNode.genomeConservationPct = (pgc / totalGenCount) * 100.0;
+                }
+            }
+
+            if (GexfJS.params.colorNodeAttr != null && totalGenCount >= 1) {
+                var cAttrKey = GexfJS.params.colorNodeAttr;
+                var minSharedDiv = Infinity;
+                var maxSharedDiv = -Infinity;
+                for (var sni = 0; sni < nList.length; sni++) {
+                    var sn = nList[sni];
+                    var sgc = (sn.searchMeta && typeof sn.searchMeta.genomeCount === "number") ? sn.searchMeta.genomeCount : Object.keys(sn.genomes || {}).length;
+                    if (totalGenCount >= 2 && sgc <= 1) continue;
+                    var rawDv = parseFloat(sn.attributes && sn.attributes[cAttrKey]);
+                    if (!isNaN(rawDv)) {
+                        if (rawDv < minSharedDiv) minSharedDiv = rawDv;
+                        if (rawDv > maxSharedDiv) maxSharedDiv = rawDv;
+                    }
+                }
+                var hasDivSpread = (maxSharedDiv > minSharedDiv + 1e-6);
+
+                for (var cni = 0; cni < nList.length; cni++) {
+                    var cn = nList[cni];
+                    var ngc = (cn.searchMeta && typeof cn.searchMeta.genomeCount === "number") ? cn.searchMeta.genomeCount : Object.keys(cn.genomes || {}).length;
+                    var isNodeSing = (totalGenCount >= 2 && ngc <= 1);
+                    var nScore = 1.0;
+                    if (!isNodeSing && totalGenCount >= 2) {
+                        var ndv = parseFloat(cn.attributes && cn.attributes[cAttrKey]);
+                        if (hasDivSpread && !isNaN(ndv)) {
+                            nScore = (ndv - minSharedDiv) / (maxSharedDiv - minSharedDiv);
+                        } else {
+                            nScore = (totalGenCount === 2) ? 1.0 : ((ngc - 2) / Math.max(1, totalGenCount - 2));
+                        }
+                    }
+                    var nc = conservationRampRgb(nScore, isNodeSing);
+                    cn.conservationTier = nc.tier;
+                    cn.conservationScore = nc.score;
+                    var nBaseAlpha = isNodeSing ? ".74" : ".92";
+                    cn.color = {
+                        rgb: { r: String(nc.r), g: String(nc.g), b: String(nc.b) },
+                        base: "rgba(" + nc.r + "," + nc.g + "," + nc.b + "," + nBaseAlpha + ")",
+                        gris: "rgba(" + nc.r + "," + nc.g + "," + nc.b + ",.25)"
+                    };
+                }
+
+                for (var cei = 0; cei < eList.length; cei++) {
+                    var ce = eList[cei];
+                    var egc = ce.genomes ? Object.keys(ce.genomes).length : 0;
+                    var isEdgeSing = false;
+                    var eScore = 1.0;
+                    if (totalGenCount >= 2) {
+                        if (egc > 0) {
+                            isEdgeSing = (egc <= 1);
+                            if (!isEdgeSing) {
+                                eScore = (totalGenCount === 2) ? 1.0 : ((egc - 2) / Math.max(1, totalGenCount - 2));
+                            }
+                        } else {
+                            var ewFrac = (typeof ce.weight === "number" && !isNaN(ce.weight)) ? ce.weight : 0;
+                            isEdgeSing = (ewFrac <= (1.0 / totalGenCount) + 1e-4);
+                            if (!isEdgeSing) {
+                                var twoFrac = Math.min(0.999, 2.0 / totalGenCount);
+                                eScore = (totalGenCount === 2) ? 1.0 : ((ewFrac - twoFrac) / Math.max(1e-6, 1.0 - twoFrac));
+                            }
+                        }
+                    }
+                    var ec = conservationRampRgb(eScore, isEdgeSing);
+                    ce.rgb = { r: ec.r, g: ec.g, b: ec.b };
+                    ce.isSingletonConservation = isEdgeSing;
+                    ce.conservationTier = ec.tier;
+                    ce.conservationScore = ec.score;
+                    var eAlpha = isEdgeSing ? 0.26 : (0.64 + 0.26 * ec.score);
+                    ce.color = "rgba(" + ec.r + "," + ec.g + "," + ec.b + "," + eAlpha.toFixed(2) + ")";
+                }
+
+                // Re-render Overview Minimap layered by conservation tier (grey singletons -> yellow/orange -> red core)
+                GexfJS.ctxMini.clearRect(0, 0, GexfJS.overviewWidth, GexfJS.overviewHeight);
+                for (var tierPass = 0; tierPass <= 2; tierPass++) {
+                    for (var mni = 0; mni < nList.length; mni++) {
+                        var mn = nList[mni];
+                        if ((mn.conservationTier || 0) !== tierPass) continue;
+                        GexfJS.ctxMini.fillStyle = (tierPass === 0) ? "rgba(153,158,166,0.52)" : mn.color.base;
+                        GexfJS.ctxMini.beginPath();
+                        GexfJS.ctxMini.arc(
+                            mn.coords.base.x * GexfJS.overviewScale,
+                            mn.coords.base.y * GexfJS.overviewScale,
+                            mn.coords.base.r * GexfJS.overviewScale + (tierPass === 2 ? 1.25 : 0.9),
+                            0,
+                            Math.PI * 2,
+                            true
+                        );
+                        GexfJS.ctxMini.closePath();
+                        GexfJS.ctxMini.fill();
+                    }
+                }
+            }
+        })();
         
         GexfJS.imageMini = GexfJS.ctxMini.getImageData(0, 0, GexfJS.overviewWidth, GexfJS.overviewHeight);
         var xmlString = (new XMLSerializer()).serializeToString(data);
@@ -1061,7 +1528,8 @@ function traceMap() {
         return;
     }
     var _identical = GexfJS.areParamsIdentical;
-    GexfJS.params.mousePosition = ( GexfJS.params.useLens ? ( GexfJS.mousePosition ? ( GexfJS.mousePosition.x + "," + GexfJS.mousePosition.y ) : "out" ) : null );
+    var _trackMouseForTool = Boolean(GexfJS.params.useLens || (GexfJS.params.boxSelectMode && (GexfJS.params.selectTool === "brush" || GexfJS.params.selectTool === "strand")));
+    GexfJS.params.mousePosition = ( _trackMouseForTool ? ( GexfJS.mousePosition ? ( GexfJS.mousePosition.x + "," + GexfJS.mousePosition.y ) : "out" ) : null );
     for (var i in GexfJS.params) {
         _identical = _identical && ( GexfJS.params[i] == GexfJS.oldParams[i] );
     }
@@ -1135,7 +1603,9 @@ function traceMap() {
     var _isSubgraphLocusFilter = Boolean(GexfJS.params.focusLocusActive && GexfJS.params.locusFilterMode === 'subgraph');
     var _hasFocusedLocusNodeSet = Boolean(GexfJS.params.focusedLocusNodes && !jQuery.isEmptyObject(GexfJS.params.focusedLocusNodes));
     var _hasLocusFilter = Boolean(GexfJS.params.focusLocusActive && (_isSubgraphLocusFilter || (GexfJS.params.locusContigFilter && !jQuery.isEmptyObject(GexfJS.params.locusContigFilter))));
-    var _filterActive = Boolean(_hasGenomeFilter || _hasContigFilter || _hasBlockFilter || _hasPinFilter || _hasLocusFilter);
+    var _minConsPct = (typeof GexfJS.params.minConservationPct === "number" && GexfJS.params.minConservationPct > 0) ? GexfJS.params.minConservationPct : 0;
+    var _hasConservationFilter = (_minConsPct > 0);
+    var _filterActive = Boolean(_hasGenomeFilter || _hasContigFilter || _hasBlockFilter || _hasPinFilter || _hasLocusFilter || _hasConservationFilter);
     
     for (var i in GexfJS.graph.nodeList) {
         var _d = GexfJS.graph.nodeList[i];
@@ -1188,7 +1658,8 @@ function traceMap() {
             }
         }
         var _passesPin = !_hasPinFilter || Boolean(_pinAllowedNodes[_d.id]);
-        var _passesFilter = _passesManual && _passesBlock && _passesPin && _passesLocus;
+        var _passesConservation = !_hasConservationFilter || (((typeof _d.genomeConservationPct === "number") ? _d.genomeConservationPct : 100.0) + 1e-6 >= _minConsPct);
+        var _passesFilter = _passesManual && _passesBlock && _passesPin && _passesLocus && _passesConservation;
         _d.filteredOut = !_passesFilter;
         _d.visible = _passesFilter && ( GexfJS.params.currentNode == -1 || GexfJS.params.path_active || GexfJS.params.locusSpotlightActive || i == _centralNode || GexfJS.params.showEdges );
     }
@@ -1206,10 +1677,13 @@ function traceMap() {
                          (GexfJS.params.anchorNodes && !jQuery.isEmptyObject(GexfJS.params.anchorNodes));
     var hasSpecialtyMarkers = Boolean(GexfJS.params.specialtyNodeMarkers && !jQuery.isEmptyObject(GexfJS.params.specialtyNodeMarkers));
     var specFadeOnly = Boolean(hasSpecialtyMarkers && GexfJS.params.specialtyFadeActive !== false && !hasActiveNodes && !GexfJS.params.locusSpotlightActive);
-    var _isExplicitEdgeFade = Boolean(GexfJS.params.path_active || hasActiveNodes || specFadeOnly);
+    var _suppressSpecVisitFade = Boolean(GexfJS.params.specialtyLocusVisitActive && !GexfJS.params.activePhenomenon && GexfJS.params.specialtyFadeActive === false);
+    var _isExplicitEdgeFade = Boolean((!_suppressSpecVisitFade && (GexfJS.params.path_active || hasActiveNodes)) || specFadeOnly);
 
     var _egoNeighborMode = ( _centralNode != -1 ) && ( !GexfJS.params.path_active && !GexfJS.params.locusSpotlightActive && !hasActiveNodes );
     var _displayEdges = ( GexfJS.params.showEdges && ( GexfJS.params.currentNode == -1 || GexfJS.params.path_active || GexfJS.params.locusSpotlightActive || hasActiveNodes ) );
+    var _deferredMidHeatmapEdges = [];
+    var _deferredCoreHeatmapEdges = [];
     var _deferredActiveEdges = [];
 
     var getNodeOuterClearance = function(nodeObj, nodeIdx, coordObj) {
@@ -1448,7 +1922,8 @@ function traceMap() {
             }
         }
 
-        if (  (( _isLinked || _displayEdges ) && ( _ds.withinFrame || _dt.withinFrame ) &&  _ds.visible && _dt.visible) || active_edge || ref_edge || _spotEdge) {
+        var _edgeDisplayAllowed = _displayEdges && !(GexfJS.params.hideCrossRepliconEdges && _d.isCrossReplicon);
+        if (  (( _isLinked || _edgeDisplayAllowed ) && ( _ds.withinFrame || _dt.withinFrame ) &&  _ds.visible && _dt.visible) || active_edge || ref_edge || _spotEdge) {
             var _coords = ( ( GexfJS.params.useLens && GexfJS.mousePosition ) ? calcCoord( GexfJS.mousePosition.x , GexfJS.mousePosition.y , _ds.coords.actual ) : _ds.coords.actual );
             _coordt = ( (GexfJS.params.useLens && GexfJS.mousePosition) ? calcCoord( GexfJS.mousePosition.x , GexfJS.mousePosition.y , _dt.coords.actual ) : _dt.coords.actual );
             var _color;
@@ -1491,6 +1966,7 @@ function traceMap() {
                     drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _coords, _coordt, _clrS, _clrT, _spotBgCol, _spotBgLW, false, _arrowAtS, _arrowAtT, false, false);
                 }
             } else {
+                var _deferConservedTier = 0;
                 if (ref_edge && !active_edge) {
                     _color = "#0288d1";
                     _lineW = Math.max(2.2, _baseEdgeW * 1.6);
@@ -1520,19 +1996,29 @@ function traceMap() {
                 else {
                     // 3. Not highlighted (either neighbor hover or background)
                     var _useHeatmapEdges = Boolean(GexfJS.params.heatmapEdges && !GexfJS.params.muteDefaultColors);
+                    var isNeighborHover = Boolean(_isLinked && !_isExplicitEdgeFade);
+                    var _shouldFadeBgEdge = Boolean(_isExplicitEdgeFade || (_egoNeighborMode && !_isLinked));
                     var baseEdgeColor = _edgeOverride
                         ? hexToRgbaStr(_edgeOverride, 0.85)
                         : (GexfJS.params.muteDefaultColors ? "rgba(180,180,180,0.5)" : _d.color);
+                    var _hmSing = Boolean(_d.isSingletonConservation);
+                    var _hmScore = (typeof _d.conservationScore === "number") ? _d.conservationScore : 0.5;
+                    var _hmAlpha = _hmSing ? 0.26 : (0.64 + 0.26 * _hmScore);
                     var bgEdgeColor = _edgeOverride
-                        ? hexToRgbaStr(_edgeOverride, _isExplicitEdgeFade ? 0.20 : 0.55)
+                        ? hexToRgbaStr(_edgeOverride, _shouldFadeBgEdge ? 0.20 : 0.55)
                         : (_useHeatmapEdges
-                            ? (_isExplicitEdgeFade
-                                ? maskColorStr("rgb(" + _d.rgb.r + "," + _d.rgb.g + "," + _d.rgb.b + ")", 0.18)
-                                : "rgba(" + _d.rgb.r + "," + _d.rgb.g + "," + _d.rgb.b + ",0.65)")
+                            ? (_shouldFadeBgEdge
+                                ? maskColorStr("rgb(" + _d.rgb.r + "," + _d.rgb.g + "," + _d.rgb.b + ")", _hmSing ? 0.12 : 0.22)
+                                : "rgba(" + _d.rgb.r + "," + _d.rgb.g + "," + _d.rgb.b + "," + _hmAlpha.toFixed(2) + ")")
                             : "rgba(110,118,129,0.22)");
-                    var isNeighborHover = Boolean(_isLinked && !_isExplicitEdgeFade);
                     _color = isNeighborHover ? baseEdgeColor : bgEdgeColor;
-                    _lineW = isNeighborHover ? Math.max(1.6, _baseEdgeW * 1.5) : _baseEdgeW;
+                    var _hmWidthMult = (!_edgeOverride && _useHeatmapEdges && !_shouldFadeBgEdge && !_hmSing)
+                        ? (1.06 + 0.38 * _hmScore)
+                        : 1.0;
+                    _lineW = isNeighborHover ? Math.max(1.6, _baseEdgeW * 1.5) : (_baseEdgeW * _hmWidthMult);
+                    _deferConservedTier = (!_edgeOverride && _useHeatmapEdges && !_shouldFadeBgEdge && !isNeighborHover && !(active_edge || ref_edge))
+                        ? (_d.conservationTier || 0)
+                        : 0;
                 }
 
                 if (active_edge || ref_edge) {
@@ -1548,6 +2034,18 @@ function traceMap() {
                         dashed: _isDashed,
                         spotEdge: null
                     });
+                } else if (_deferConservedTier >= 1) {
+                    var _hmBucket = (_deferConservedTier >= 2) ? _deferredCoreHeatmapEdges : _deferredMidHeatmapEdges;
+                    _hmBucket.push({
+                        coords: _coords,
+                        coordt: _coordt,
+                        clrS: _clrS,
+                        clrT: _clrT,
+                        arrowAtS: _arrowAtS,
+                        arrowAtT: _arrowAtT,
+                        color: _color,
+                        lineWidth: _lineW
+                    });
                 } else {
                     drawEdgeWithOutwardArrows(
                         GexfJS.ctxGraphe,
@@ -1561,11 +2059,21 @@ function traceMap() {
                         _arrowAtS,
                         _arrowAtT,
                         Boolean(_isLinked && !_isExplicitEdgeFade),
-                        !_isExplicitEdgeFade
+                        !_isExplicitEdgeFade && !(_egoNeighborMode && !_isLinked)
                     );
                 }
             }
         }
+    }
+
+    // Pass 1b: Layer shared accessory (Yellow -> Orange) and Core (Orange -> Red) conservation edges over 1-genome Grey edges
+    for (var hm1 = 0; hm1 < _deferredMidHeatmapEdges.length; hm1++) {
+        var _hme1 = _deferredMidHeatmapEdges[hm1];
+        drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _hme1.coords, _hme1.coordt, _hme1.clrS, _hme1.clrT, _hme1.color, _hme1.lineWidth, false, _hme1.arrowAtS, _hme1.arrowAtT, false, true);
+    }
+    for (var hm2 = 0; hm2 < _deferredCoreHeatmapEdges.length; hm2++) {
+        var _hme2 = _deferredCoreHeatmapEdges[hm2];
+        drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _hme2.coords, _hme2.coordt, _hme2.clrS, _hme2.clrT, _hme2.color, _hme2.lineWidth, false, _hme2.arrowAtS, _hme2.arrowAtT, false, true);
     }
 
     // Helper to draw a spotlighted edge track with optional perpendicular offset, outward end arrowhead(s), and extra middle chevron
@@ -1645,7 +2153,7 @@ function traceMap() {
         _dnc.coords.real = ( (GexfJS.params.useLens && GexfJS.mousePosition ) ? calcCoord( GexfJS.mousePosition.x , GexfJS.mousePosition.y , _dnc.coords.actual ) : _dnc.coords.actual );
     }
     
-    var isFadeMode = (_tagsMisEnValeur.length > 0 || hasActiveNodes || GexfJS.params.path_active || specFadeOnly);
+    var isFadeMode = (_tagsMisEnValeur.length > 0 || (!_suppressSpecVisitFade && (hasActiveNodes || GexfJS.params.path_active)) || specFadeOnly);
 
     var drawSpecialtyMarker = function(ctx, x, y, r, specObj, hasInnerRing, preserveInnerFill) {
         if (!specObj || !specObj.colors || !specObj.colors.length) return;
@@ -1889,9 +2397,13 @@ function traceMap() {
         return hasInnerRoleRing;
     };
 
-    // Pass 1: Draw unmarked / non-active background nodes first so foreground highlights & specialty beacons are never occluded when zoomed out
+    // Pass 1: Draw unmarked / non-active background nodes first (layered grey -> yellow/orange -> red in conservation heatmap mode)
+    // so conserved nodes, foreground highlights, and specialty beacons are never occluded when zoomed out
     var _foregroundNodes = [];
+    var _deferredMidHeatmapNodes = [];
+    var _deferredCoreHeatmapNodes = [];
     var _deferredSpecMarkers = [];
+    var _layerConservationNodes = Boolean(!GexfJS.params.muteDefaultColors);
     for (var i in GexfJS.graph.nodeList) {
         var _d = GexfJS.graph.nodeList[i];
         if (_d.visible && _d.withinFrame) {
@@ -1908,11 +2420,21 @@ function traceMap() {
 
                 if (_isFgActive || _isFgSpot || _isFgSpec || _d.isTag) {
                     _foregroundNodes.push({ node: _d, idx: _iNum, spec: _isFgSpec ? _specCheck : null, isActive: _isFgActive || _isFgSpot });
+                } else if (_layerConservationNodes && (_d.conservationTier || 0) >= 2) {
+                    _deferredCoreHeatmapNodes.push({ node: _d, idx: _iNum });
+                } else if (_layerConservationNodes && (_d.conservationTier || 0) === 1) {
+                    _deferredMidHeatmapNodes.push({ node: _d, idx: _iNum });
                 } else {
                     drawSingleNodeBody(_d, _iNum);
                 }
             }
         }
+    }
+    for (var hmn1 = 0; hmn1 < _deferredMidHeatmapNodes.length; hmn1++) {
+        drawSingleNodeBody(_deferredMidHeatmapNodes[hmn1].node, _deferredMidHeatmapNodes[hmn1].idx);
+    }
+    for (var hmn2 = 0; hmn2 < _deferredCoreHeatmapNodes.length; hmn2++) {
+        drawSingleNodeBody(_deferredCoreHeatmapNodes[hmn2].node, _deferredCoreHeatmapNodes[hmn2].idx);
     }
 
     // Pass 2: Draw foreground active/anchor/spotlighted/specialty node bodies
@@ -2612,9 +3134,10 @@ function traceMap() {
             _by = Math.min(_sb.y1, _sb.y2),
             _bw = Math.abs(_sb.x2 - _sb.x1),
             _bh = Math.abs(_sb.y2 - _sb.y1);
+        var _isSubBox = Boolean(GexfJS.boxSelectSubtract);
         GexfJS.ctxGraphe.save();
-        GexfJS.ctxGraphe.fillStyle = "rgba(156, 39, 176, 0.12)";
-        GexfJS.ctxGraphe.strokeStyle = "#8e24aa";
+        GexfJS.ctxGraphe.fillStyle = _isSubBox ? "rgba(220, 38, 38, 0.11)" : "rgba(156, 39, 176, 0.12)";
+        GexfJS.ctxGraphe.strokeStyle = _isSubBox ? "#dc2626" : "#8e24aa";
         GexfJS.ctxGraphe.lineWidth = 1.8;
         if (GexfJS.ctxGraphe.setLineDash) {
             GexfJS.ctxGraphe.setLineDash([6, 4]);
@@ -2622,6 +3145,101 @@ function traceMap() {
         GexfJS.ctxGraphe.fillRect(_bx, _by, _bw, _bh);
         GexfJS.ctxGraphe.strokeRect(_bx, _by, _bw, _bh);
         GexfJS.ctxGraphe.restore();
+    }
+
+    // Draw live Paint Brush stroke hits & circular Brush cursor when Brush tool is active
+    if (GexfJS.params.boxSelectMode && GexfJS.params.selectTool === "brush" && !GexfJS.spacePanActive) {
+        var _isEraseNow = GexfJS.brushSelecting
+            ? Boolean(GexfJS.brushIsErase)
+            : (Boolean(GexfJS.params.brushEraseMode) !== Boolean(GexfJS.altKeyHeld));
+        var _bRad = Math.max(4, GexfJS.params.brushRadius || 22);
+
+        if (GexfJS.brushSelecting && Array.isArray(GexfJS.brushHitList) && GexfJS.brushHitList.length > 0) {
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.fillStyle = _isEraseNow ? "rgba(220, 38, 38, 0.30)" : "rgba(142, 36, 170, 0.34)";
+            GexfJS.ctxGraphe.strokeStyle = _isEraseNow ? "#dc2626" : "#8e24aa";
+            GexfJS.ctxGraphe.lineWidth = 1.8;
+            for (var bhi = 0; bhi < GexfJS.brushHitList.length; bhi++) {
+                var bhNode = GexfJS.graph.nodeList[GexfJS.brushHitList[bhi]];
+                if (!bhNode || !bhNode.coords || !bhNode.coords.actual) continue;
+                var bhc = bhNode.coords.actual;
+                var bhr = Math.max(3.2, (bhc.r || 1.5) + 2.2);
+                GexfJS.ctxGraphe.beginPath();
+                GexfJS.ctxGraphe.arc(bhc.x, bhc.y, bhr, 0, Math.PI * 2, true);
+                GexfJS.ctxGraphe.closePath();
+                GexfJS.ctxGraphe.fill();
+                GexfJS.ctxGraphe.stroke();
+            }
+            GexfJS.ctxGraphe.restore();
+        }
+
+        if (GexfJS.mousePosition) {
+            var bmx = GexfJS.mousePosition.x;
+            var bmy = GexfJS.mousePosition.y;
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.fillStyle = _isEraseNow ? "rgba(220, 38, 38, 0.10)" : "rgba(142, 36, 170, 0.11)";
+            GexfJS.ctxGraphe.strokeStyle = _isEraseNow ? "rgba(220, 38, 38, 0.88)" : "rgba(142, 36, 170, 0.88)";
+            GexfJS.ctxGraphe.lineWidth = 1.7;
+            if (GexfJS.ctxGraphe.setLineDash) {
+                GexfJS.ctxGraphe.setLineDash(_isEraseNow ? [4, 3] : [6, 3]);
+            }
+            GexfJS.ctxGraphe.beginPath();
+            GexfJS.ctxGraphe.arc(bmx, bmy, _bRad, 0, Math.PI * 2, true);
+            GexfJS.ctxGraphe.closePath();
+            GexfJS.ctxGraphe.fill();
+            GexfJS.ctxGraphe.stroke();
+            if (GexfJS.ctxGraphe.setLineDash) GexfJS.ctxGraphe.setLineDash([]);
+            // Center + / - reticle
+            GexfJS.ctxGraphe.lineWidth = 1.5;
+            GexfJS.ctxGraphe.beginPath();
+            GexfJS.ctxGraphe.moveTo(bmx - 4, bmy);
+            GexfJS.ctxGraphe.lineTo(bmx + 4, bmy);
+            if (!_isEraseNow) {
+                GexfJS.ctxGraphe.moveTo(bmx, bmy - 4);
+                GexfJS.ctxGraphe.lineTo(bmx, bmy + 4);
+            }
+            GexfJS.ctxGraphe.stroke();
+            GexfJS.ctxGraphe.restore();
+        }
+    }
+
+    // Draw live collinear Strand preview highlight & node-count pill when hovering a node in Strand tool mode
+    if (GexfJS.params.boxSelectMode && GexfJS.params.selectTool === "strand" && !GexfJS.spacePanActive && GexfJS.params.activeNode != -1) {
+        var _stIndices = computeCollinearStrand(GexfJS.params.activeNode);
+        if (_stIndices.length > 0) {
+            var _stSubtract = Boolean(GexfJS.altKeyHeld);
+            GexfJS.ctxGraphe.save();
+            GexfJS.ctxGraphe.fillStyle = _stSubtract ? "rgba(220, 38, 38, 0.28)" : "rgba(14, 165, 233, 0.28)";
+            GexfJS.ctxGraphe.strokeStyle = _stSubtract ? "#dc2626" : "#0284c7";
+            GexfJS.ctxGraphe.lineWidth = 1.8;
+            for (var sti = 0; sti < _stIndices.length; sti++) {
+                var stNode = GexfJS.graph.nodeList[_stIndices[sti]];
+                if (!stNode || !stNode.withinFrame || !stNode.coords || !stNode.coords.actual) continue;
+                var stc = stNode.coords.actual;
+                var str = Math.max(3.2, (stc.r || 1.5) + 2.2);
+                GexfJS.ctxGraphe.beginPath();
+                GexfJS.ctxGraphe.arc(stc.x, stc.y, str, 0, Math.PI * 2, true);
+                GexfJS.ctxGraphe.closePath();
+                GexfJS.ctxGraphe.fill();
+                GexfJS.ctxGraphe.stroke();
+            }
+            if (GexfJS.mousePosition) {
+                var stTxt = (_stSubtract ? "Remove strand: " : "Strand: ") + _stIndices.length + (_stIndices.length === 1 ? " node" : " nodes");
+                GexfJS.ctxGraphe.font = "bold 11.5px Helvetica, Arial, sans-serif";
+                var stW = GexfJS.ctxGraphe.measureText(stTxt).width + 14;
+                var stX = Math.min(GexfJS.graphZone.width - stW - 8, GexfJS.mousePosition.x + 14);
+                var stY = Math.max(12, GexfJS.mousePosition.y - 26);
+                GexfJS.ctxGraphe.fillStyle = "rgba(15, 23, 42, 0.88)";
+                GexfJS.ctxGraphe.beginPath();
+                GexfJS.ctxGraphe.rect(stX, stY, stW, 20);
+                GexfJS.ctxGraphe.fill();
+                GexfJS.ctxGraphe.fillStyle = "#ffffff";
+                GexfJS.ctxGraphe.textAlign = "left";
+                GexfJS.ctxGraphe.textBaseline = "middle";
+                GexfJS.ctxGraphe.fillText(stTxt, stX + 7, stY + 10.5);
+            }
+            GexfJS.ctxGraphe.restore();
+        }
     }
     
     GexfJS.ctxMini.putImageData(GexfJS.imageMini, 0, 0);
@@ -2962,10 +3580,26 @@ function updateAutoComplete(_sender) {
 
 function updateButtonStates() {
     $("#lensButton").attr("class",GexfJS.params.useLens?"":"off")
-        .attr("title", strLang( GexfJS.params.showEdges ? "lensOff" : "lensOn" ) );
+        .attr("title", strLang( GexfJS.params.useLens ? "lensOff" : "lensOn" ) );
 
-    $("#edgesButton").attr("class",GexfJS.params.showEdges?"":"off")
-        .attr("title", strLang( GexfJS.params.showEdges ? "edgeOff" : "edgeOn" ) );
+    var edgeBtnClass = "";
+    var edgeBtnTitle = "";
+    if (!GexfJS.params.showEdges) {
+        edgeBtnClass = "off";
+        edgeBtnTitle = strLang("edgeOn") + " (Cmd/Ctrl+Click: show intra-replicon edges only)";
+    } else if (GexfJS.params.hideCrossRepliconEdges) {
+        edgeBtnClass = "intra-only";
+        edgeBtnTitle = "Cross-replicon edges hidden (Click: hide all edges \u00b7 Cmd/Ctrl+Click: show all edges)";
+    } else {
+        edgeBtnClass = "";
+        edgeBtnTitle = strLang("edgeOff") + " (Cmd/Ctrl+Click: hide cross-replicon edges)";
+    }
+    $("#edgesButton").attr("class", edgeBtnClass).attr("title", edgeBtnTitle);
+
+    var _crossChk = document.getElementById("gexfCrossEdgesToggle");
+    if (_crossChk) {
+        _crossChk.checked = !GexfJS.params.hideCrossRepliconEdges;
+    }
 }
 
 function setParams(paramlist) {
@@ -3101,12 +3735,15 @@ function startGraphViewer(data){
             }
         });
     $("#carte")
+        .off("mousemove click mousedown mouseup mouseout")
         .mousemove(onGraphMove)
         .click(onGraphClick)
         .mousedown(startMove)
+        .mouseup(endMove)
         .mouseout(function() {
             GexfJS.mousePosition = null;
             endMove();
+            if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
         })
         .mousewheel(onGraphScroll);
     $("#overview")
@@ -3139,9 +3776,27 @@ function startGraphViewer(data){
         updateButtonStates();
         return false;
     });
-    $("#edgesButton").click(function () {
-        GexfJS.params.showEdges = !GexfJS.params.showEdges;
+    $("#edgesButton").click(function (evt) {
+        var isMod = Boolean(evt && (evt.metaKey || evt.ctrlKey));
+        if (isMod) {
+            if (!GexfJS.params.showEdges) {
+                GexfJS.params.showEdges = true;
+                GexfJS.params.hideCrossRepliconEdges = true;
+            } else {
+                GexfJS.params.hideCrossRepliconEdges = !GexfJS.params.hideCrossRepliconEdges;
+            }
+        } else {
+            if (GexfJS.params.showEdges) {
+                GexfJS.params.showEdges = false;
+                GexfJS.params.hideCrossRepliconEdges = false;
+            } else {
+                GexfJS.params.showEdges = true;
+                GexfJS.params.hideCrossRepliconEdges = false;
+            }
+        }
+        if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
         updateButtonStates();
+        if (evt && evt.preventDefault) evt.preventDefault();
         return false;
     });
 	$("#aUnfold").click(function() {
