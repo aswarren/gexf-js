@@ -547,6 +547,7 @@ function getActiveSelectCursor() {
 
 function startMove(evt) {
     evt.preventDefault();
+    GexfJS.suppressNextClick = false;
     var isCarte = (this && this.id === "carte");
     var isPanOverride = Boolean(GexfJS.spacePanActive || (evt && (evt.button === 1 || evt.button === 2)));
     var selActive = Boolean(isCarte && !isPanOverride && GexfJS.params && GexfJS.params.boxSelectMode);
@@ -583,6 +584,10 @@ function startMove(evt) {
         GexfJS.selectionBox = null;
         GexfJS.dragOn = true;
     }
+    GexfJS.dragStartMouse = {
+        x : evt.pageX,
+        y : evt.pageY
+    };
     GexfJS.lastMouse = {
         x : evt.pageX,
         y : evt.pageY
@@ -601,6 +606,8 @@ function endMove(evt) {
         GexfJS.boxSelectSubtract = false;
         GexfJS.selectionBox = null;
         if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
+    } else if (GexfJS.dragOn && GexfJS.mouseHasMoved) {
+        GexfJS.suppressNextClick = true;
     }
     GexfJS.dragOn = false;
     var nextCur = getActiveSelectCursor();
@@ -656,11 +663,40 @@ function onGraphClick(evt) {
             return;
         }
 
-        displayNode(GexfJS.params.activeNode);
-        
-        // ALWAYS clear these states on a non-additive click to reset the view.
-        // If a node was clicked, displayNode handles its own focus.
-        // If background was clicked (-1), this safely returns to default.
+        // Only switch focus on single-click when an actual node was clicked;
+        // single-clicking empty background preserves the active view (require double-click on empty space to exit).
+        if (GexfJS.params.activeNode != -1) {
+            displayNode(GexfJS.params.activeNode);
+            GexfJS.params.activeEdges = {};
+            GexfJS.params.path_active = false;
+            GexfJS.params.activeNodes = {};
+            GexfJS.params.anchorNodes = {};
+            GexfJS.params.dashedEdges = {};
+            GexfJS.params.referenceEdges = {};
+            GexfJS.params.locusContigFilter = {};
+            GexfJS.params.focusedLocusNodes = {};
+            GexfJS.params.focusLocusActive = false;
+            GexfJS.params.specialtyLocusVisitActive = false;
+        }
+    }
+    endMove();
+}
+
+function onGraphDblClick(evt) {
+    if (!GexfJS.graph) return;
+    if (GexfJS.params && GexfJS.params.boxSelectMode && GexfJS.params.selectTool === "brush" && !GexfJS.spacePanActive) {
+        return;
+    }
+    var off = $(this).offset();
+    if (off && evt && typeof evt.pageX === "number") {
+        GexfJS.mousePosition = {
+            x : evt.pageX - off.left,
+            y : evt.pageY - off.top
+        };
+    }
+    var hitNode = GexfJS.mousePosition ? getNodeFromPos(GexfJS.mousePosition) : GexfJS.params.activeNode;
+    if (hitNode == -1) {
+        displayNode(-1);
         GexfJS.params.activeEdges = {};
         GexfJS.params.path_active = false;
         GexfJS.params.activeNodes = {};
@@ -671,8 +707,8 @@ function onGraphClick(evt) {
         GexfJS.params.focusedLocusNodes = {};
         GexfJS.params.focusLocusActive = false;
         GexfJS.params.specialtyLocusVisitActive = false;
+        if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
     }
-    endMove();
 }
 
 function changeGraphPosition(evt, echelle) {
@@ -721,7 +757,10 @@ function onGraphMove(evt) {
         if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
     } else if (GexfJS.dragOn) {
         changeGraphPosition(evt,GexfJS.echelleGenerale);
-        GexfJS.mouseHasMoved = true;
+        var ds = GexfJS.dragStartMouse;
+        if (!ds || Math.abs(evt.pageX - ds.x) > 2 || Math.abs(evt.pageY - ds.y) > 2) {
+            GexfJS.mouseHasMoved = true;
+        }
     } else {
         GexfJS.params.activeNode = getNodeFromPos(GexfJS.mousePosition);
         var curStyle = getActiveSelectCursor();
@@ -3735,14 +3774,16 @@ function startGraphViewer(data){
             }
         });
     $("#carte")
-        .off("mousemove click mousedown mouseup mouseout")
+        .off("mousemove click dblclick mousedown mouseup mouseout")
         .mousemove(onGraphMove)
         .click(onGraphClick)
+        .dblclick(onGraphDblClick)
         .mousedown(startMove)
         .mouseup(endMove)
         .mouseout(function() {
             GexfJS.mousePosition = null;
             endMove();
+            GexfJS.suppressNextClick = false;
             if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
         })
         .mousewheel(onGraphScroll);
