@@ -677,6 +677,7 @@ function onGraphClick(evt) {
             GexfJS.params.focusedLocusNodes = {};
             GexfJS.params.focusLocusActive = false;
             GexfJS.params.specialtyLocusVisitActive = false;
+            GexfJS.params.forceFadeEmptyHighlight = false;
         }
     }
     endMove();
@@ -707,6 +708,7 @@ function onGraphDblClick(evt) {
         GexfJS.params.focusedLocusNodes = {};
         GexfJS.params.focusLocusActive = false;
         GexfJS.params.specialtyLocusVisitActive = false;
+        GexfJS.params.forceFadeEmptyHighlight = false;
         if (GexfJS.oldParams) delete GexfJS.oldParams.zoomLevel;
     }
 }
@@ -1659,7 +1661,11 @@ function traceMap() {
     var _hasLocusFilter = Boolean(GexfJS.params.focusLocusActive && (_isSubgraphLocusFilter || (GexfJS.params.locusContigFilter && !jQuery.isEmptyObject(GexfJS.params.locusContigFilter))));
     var _minConsPct = (typeof GexfJS.params.minConservationPct === "number" && GexfJS.params.minConservationPct > 0) ? GexfJS.params.minConservationPct : 0;
     var _hasConservationFilter = (_minConsPct > 0);
-    var _filterActive = Boolean(_hasGenomeFilter || _hasContigFilter || _hasBlockFilter || _hasPinFilter || _hasLocusFilter || _hasConservationFilter);
+    var _genomeGroupList = (Array.isArray(GexfJS.params.activeGenomeGroupFilter) && GexfJS.params.activeGenomeGroupFilter.length > 0)
+        ? GexfJS.params.activeGenomeGroupFilter
+        : null;
+    var _hasGenomeGroupFilter = Boolean(_genomeGroupList);
+    var _filterActive = Boolean(_hasGenomeFilter || _hasGenomeGroupFilter || _hasContigFilter || _hasBlockFilter || _hasPinFilter || _hasLocusFilter || _hasConservationFilter);
     
     for (var i in GexfJS.graph.nodeList) {
         var _d = GexfJS.graph.nodeList[i];
@@ -1670,7 +1676,23 @@ function traceMap() {
         }
         _d.withinFrame = ( ( _d.coords.actual.x + _d.coords.actual.r > 0 ) && ( _d.coords.actual.x - _d.coords.actual.r < GexfJS.graphZone.width ) && ( _d.coords.actual.y + _d.coords.actual.r > 0) && (_d.coords.actual.y - _d.coords.actual.r < GexfJS.graphZone.height) );
         var _passesManual = true;
-        if (_hasGenomeFilter || _hasContigFilter) {
+        if (_hasGenomeGroupFilter) {
+            for (var _ggi = 0; _ggi < _genomeGroupList.length; _ggi++) {
+                var _gGrp = _genomeGroupList[_ggi];
+                var _grpHit = false;
+                if (_d.genomes && _gGrp) {
+                    for (var _ggid in _gGrp) {
+                        if (_d.genomes[_ggid]) { _grpHit = true; break; }
+                    }
+                }
+                if (!_grpHit) { _passesManual = false; break; }
+            }
+            if (!_passesManual && _hasContigFilter && _d.sequences) {
+                for (var _fc0 in GexfJS.params.activeContigFilter) {
+                    if (_d.sequences[_fc0]) { _passesManual = true; break; }
+                }
+            }
+        } else if (_hasGenomeFilter || _hasContigFilter) {
             _passesManual = false;
             if (_hasGenomeFilter && _d.genomes) {
                 for (var _fg in GexfJS.params.activeGenomeFilter) {
@@ -1732,7 +1754,8 @@ function traceMap() {
     var hasSpecialtyMarkers = Boolean(GexfJS.params.specialtyNodeMarkers && !jQuery.isEmptyObject(GexfJS.params.specialtyNodeMarkers));
     var specFadeOnly = Boolean(hasSpecialtyMarkers && GexfJS.params.specialtyFadeActive !== false && !hasActiveNodes && !GexfJS.params.locusSpotlightActive);
     var _suppressSpecVisitFade = Boolean(GexfJS.params.specialtyLocusVisitActive && !GexfJS.params.activePhenomenon && GexfJS.params.specialtyFadeActive === false);
-    var _isExplicitEdgeFade = Boolean((!_suppressSpecVisitFade && (GexfJS.params.path_active || hasActiveNodes)) || specFadeOnly);
+    var _forceEmptyFade = Boolean(GexfJS.params.forceFadeEmptyHighlight);
+    var _isExplicitEdgeFade = Boolean((!_suppressSpecVisitFade && (GexfJS.params.path_active || hasActiveNodes || _forceEmptyFade)) || specFadeOnly);
 
     var _egoNeighborMode = ( _centralNode != -1 ) && ( !GexfJS.params.path_active && !GexfJS.params.locusSpotlightActive && !hasActiveNodes );
     var _displayEdges = ( GexfJS.params.showEdges && ( GexfJS.params.currentNode == -1 || GexfJS.params.path_active || GexfJS.params.locusSpotlightActive || hasActiveNodes ) );
@@ -1909,7 +1932,25 @@ function traceMap() {
 
         if (_filterActive) {
             if (_ds.filteredOut || _dt.filteredOut) continue;
-            if (_hasGenomeFilter || _hasContigFilter) {
+            if (_hasGenomeGroupFilter) {
+                var _edgePassesGrp = true;
+                for (var _eggi = 0; _eggi < _genomeGroupList.length; _eggi++) {
+                    var _egGrp = _genomeGroupList[_eggi];
+                    var _egHit = false;
+                    if (_d.genomes && _egGrp) {
+                        for (var _eggid in _egGrp) {
+                            if (_d.genomes[_eggid]) { _egHit = true; break; }
+                        }
+                    }
+                    if (!_egHit) { _edgePassesGrp = false; break; }
+                }
+                if (!_edgePassesGrp && _hasContigFilter && _d.sequences) {
+                    for (var _efc0 in GexfJS.params.activeContigFilter) {
+                        if (_d.sequences[_efc0]) { _edgePassesGrp = true; break; }
+                    }
+                }
+                if (!_edgePassesGrp) continue;
+            } else if (_hasGenomeFilter || _hasContigFilter) {
                 var _edgePassesManual = false;
                 if (_hasGenomeFilter && _d.genomes) {
                     for (var _efg in GexfJS.params.activeGenomeFilter) {
@@ -2216,7 +2257,7 @@ function traceMap() {
         _dnc.coords.real = ( (GexfJS.params.useLens && GexfJS.mousePosition ) ? calcCoord( GexfJS.mousePosition.x , GexfJS.mousePosition.y , _dnc.coords.actual ) : _dnc.coords.actual );
     }
     
-    var isFadeMode = (_tagsMisEnValeur.length > 0 || (!_suppressSpecVisitFade && (hasActiveNodes || GexfJS.params.path_active)) || specFadeOnly);
+    var isFadeMode = (_tagsMisEnValeur.length > 0 || (!_suppressSpecVisitFade && (hasActiveNodes || GexfJS.params.path_active || _forceEmptyFade)) || specFadeOnly);
 
     var drawSpecialtyMarker = function(ctx, x, y, r, specObj, hasInnerRing, preserveInnerFill) {
         if (!specObj || !specObj.colors || !specObj.colors.length) return;
