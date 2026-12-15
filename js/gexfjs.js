@@ -23,6 +23,8 @@ var GexfJS = {
         activeNode : -1,
         currentNode : -1,
         activeEdges: {},
+        activeEdgeDirs: {},
+        referenceEdgeDirs: {},
         pinnedElements: {}, 
         zoomLevel: 0,
         nodeSizeFactor: 10,  // From 1. Let's make nodes 10x bigger.
@@ -239,6 +241,8 @@ function Color(_r, _g, _b) {
 
 function displayPath(_eid, _path_str, _path_attr){
 	GexfJS.params.activeEdges={};
+	GexfJS.params.activeEdgeDirs={};
+	GexfJS.params.referenceEdgeDirs={};
 	GexfJS.params.activeNodes = {};
 	if(typeof _eid !== "undefined"){
 		var _e = GexfJS.graph.edgeLookup[_eid];
@@ -258,13 +262,16 @@ function displayPath(_eid, _path_str, _path_attr){
 	else if (_path_str !== "undefined"){
 		_pathList= _path_str.split(/[ ,]+/);
 	}
-	//var _pathList = (typeof _e !== "undefined" ? _e.path : (typeof _path_str !== "undefined" ? _path_str.split(/[ ,]+/) : undefined));
+	var _dirLookupSet = {};
     for (var i in _pathList){
         var path_id = _pathList[i];
         if (!path_id) continue;
         
         var lookup_value = path_id.replace(/"/g, '');
-        var _elist = GexfJS.path_highlights[_path_attr][lookup_value];
+        if (!lookup_value) continue;
+        _dirLookupSet[lookup_value] = true;
+        var _elist = GexfJS.path_highlights[_path_attr] && GexfJS.path_highlights[_path_attr][lookup_value];
+        if (!_elist) continue;
         
         for (var edge_id in _elist){
             // 1. Mark the Edge as active
@@ -282,6 +289,38 @@ function displayPath(_eid, _path_str, _path_attr){
                 if (targetNode) GexfJS.params.activeNodes[targetNode.id] = true;
             }
         }
+    }
+    var _seqAttrKey = (GexfJS._edge_attr_value && typeof GexfJS._edge_attr_value["sequences"] !== "undefined")
+        ? String(GexfJS._edge_attr_value["sequences"])
+        : "sequences";
+    var _genAttrKey = (GexfJS._edge_attr_value && typeof GexfJS._edge_attr_value["genomes"] !== "undefined")
+        ? String(GexfJS._edge_attr_value["genomes"])
+        : "genomes";
+    var _pathAttrStr = String(_path_attr);
+    var _isSeqAttr = (_pathAttrStr === "sequences" || _pathAttrStr === _seqAttrKey);
+    var _isGenAttr = (_pathAttrStr === "genomes" || _pathAttrStr === _genAttrKey);
+
+    for (var _aeid in GexfJS.params.activeEdges) {
+        var _aeObj = GexfJS.graph.edgeLookup[_aeid];
+        if (!_aeObj) continue;
+        var _gMask = (_aeObj.hasForwardDir ? 1 : 0) | (_aeObj.hasReverseDir ? 2 : 0);
+        var _dMask = 0;
+        if (_gMask === 3) {
+            if (_isSeqAttr && _aeObj._seqFlowMask) {
+                for (var _sk in _dirLookupSet) {
+                    if ((_aeObj.sequences && _aeObj.sequences[_sk]) || _aeObj._seqFlowMask[_sk]) {
+                        _dMask |= (_aeObj._seqFlowMask[_sk] || 1);
+                    }
+                }
+            } else if (_isGenAttr && _aeObj._genomeFlowMask) {
+                for (var _gk in _dirLookupSet) {
+                    if ((_aeObj.genomes && _aeObj.genomes[_gk]) || _aeObj._genomeFlowMask[_gk]) {
+                        _dMask |= (_aeObj._genomeFlowMask[_gk] || _gMask);
+                    }
+                }
+            }
+        }
+        GexfJS.params.activeEdgeDirs[_aeid] = _dMask || _gMask;
     }
     GexfJS.params.path_active = !jQuery.isEmptyObject(GexfJS.params.activeEdges);		
 }
@@ -668,6 +707,8 @@ function onGraphClick(evt) {
         if (GexfJS.params.activeNode != -1) {
             displayNode(GexfJS.params.activeNode);
             GexfJS.params.activeEdges = {};
+            GexfJS.params.activeEdgeDirs = {};
+            GexfJS.params.referenceEdgeDirs = {};
             GexfJS.params.path_active = false;
             GexfJS.params.activeNodes = {};
             GexfJS.params.anchorNodes = {};
@@ -699,6 +740,8 @@ function onGraphDblClick(evt) {
     if (hitNode == -1) {
         displayNode(-1);
         GexfJS.params.activeEdges = {};
+        GexfJS.params.activeEdgeDirs = {};
+        GexfJS.params.referenceEdgeDirs = {};
         GexfJS.params.path_active = false;
         GexfJS.params.activeNodes = {};
         GexfJS.params.anchorNodes = {};
@@ -1790,7 +1833,8 @@ function traceMap() {
         return r + 0.5;
     };
 
-    var drawEdgeWithOutwardArrows = function(ctx, sc, tc, clrS, clrT, strokeCol, lw, dashed, arrowAtS, arrowAtT, isForeground, boostBgArrowAlpha) {
+    var INACTIVE_ARROW_GREY = "rgba(148, 163, 184, 0.56)";
+    var drawEdgeWithOutwardArrows = function(ctx, sc, tc, clrS, clrT, strokeCol, lw, dashed, arrowAtS, arrowAtT, isForeground, boostBgArrowAlpha, inactiveAtS, inactiveAtT) {
         var dx = tc.x - sc.x;
         var dy = tc.y - sc.y;
         var len = Math.sqrt(dx * dx + dy * dy);
@@ -1843,8 +1887,8 @@ function traceMap() {
                 var arrowFill = (boostBgArrowAlpha && strokeCol === "rgba(110,118,129,0.22)")
                     ? "rgba(110,118,129,0.48)"
                     : strokeCol;
-                ctx.fillStyle = arrowFill;
                 if (arrowAtT) {
+                    ctx.fillStyle = inactiveAtT ? INACTIVE_ARROW_GREY : arrowFill;
                     var tipTX = tc.x - ux * effClrT;
                     var tipTY = tc.y - uy * effClrT;
                     ctx.beginPath();
@@ -1855,6 +1899,7 @@ function traceMap() {
                     ctx.fill();
                 }
                 if (arrowAtS) {
+                    ctx.fillStyle = inactiveAtS ? INACTIVE_ARROW_GREY : arrowFill;
                     var sx = -ux;
                     var sy = -uy;
                     var tipSX = sc.x - sx * effClrS;
@@ -1894,8 +1939,8 @@ function traceMap() {
                 var cArrowFill = (boostBgArrowAlpha && strokeCol === "rgba(110,118,129,0.22)")
                     ? "rgba(110,118,129,0.48)"
                     : strokeCol;
-                ctx.fillStyle = cArrowFill;
                 if (arrowAtT) {
+                    ctx.fillStyle = inactiveAtT ? INACTIVE_ARROW_GREY : cArrowFill;
                     var cTipTX = tc.x - tux * effClrT;
                     var cTipTY = tc.y - tuy * effClrT;
                     ctx.beginPath();
@@ -1906,6 +1951,7 @@ function traceMap() {
                     ctx.fill();
                 }
                 if (arrowAtS) {
+                    ctx.fillStyle = inactiveAtS ? INACTIVE_ARROW_GREY : cArrowFill;
                     var cTipSX = sc.x - sux * effClrS;
                     var cTipSY = sc.y - suy * effClrS;
                     ctx.beginPath();
@@ -2034,7 +2080,58 @@ function traceMap() {
             var _clrT = getNodeOuterClearance(_dt, _tix, _coordt);
             var _arrowAtS = Boolean(_d.hasReverseDir);
             var _arrowAtT = Boolean(_d.hasForwardDir);
+            var _inactiveArrowAtS = false;
+            var _inactiveArrowAtT = false;
             var _edgeBirdT = getBirdseyeFactor(0.5 * ((_coords.r || 0) + (_coordt.r || 0)));
+
+            if (!GexfJS.params.locusSpotlightActive) {
+                if (active_edge) {
+                    var _aDirMask = (GexfJS.params.activeEdgeDirs && typeof GexfJS.params.activeEdgeDirs[_eid] === "number")
+                        ? GexfJS.params.activeEdgeDirs[_eid]
+                        : 0;
+                    if (_aDirMask > 0) {
+                        var _actAtT = Boolean(_aDirMask & 1);
+                        var _actAtS = Boolean(_aDirMask & 2);
+                        // On globally double-headed edges, keep both arrowheads drawn with the active direction colored and inactive direction grey
+                        _inactiveArrowAtT = Boolean(_arrowAtT && !_actAtT);
+                        _inactiveArrowAtS = Boolean(_arrowAtS && !_actAtS);
+                    }
+                } else if (ref_edge) {
+                    var _rDirMask = (GexfJS.params.referenceEdgeDirs && typeof GexfJS.params.referenceEdgeDirs[_eid] === "number")
+                        ? GexfJS.params.referenceEdgeDirs[_eid]
+                        : 0;
+                    if (_rDirMask > 0) {
+                        var _refAtT = Boolean(_rDirMask & 1);
+                        var _refAtS = Boolean(_rDirMask & 2);
+                        _inactiveArrowAtT = Boolean(_arrowAtT && !_refAtT);
+                        _inactiveArrowAtS = Boolean(_arrowAtS && !_refAtS);
+                    }
+                } else if (_isExplicitEdgeFade || GexfJS.params.path_active || (_egoNeighborMode && !_isLinked)) {
+                    // Suppress arrowheads on non-highlighted background edges while a path, selection, or annotation highlight is active
+                    _arrowAtS = false;
+                    _arrowAtT = false;
+                } else if (_arrowAtS && _arrowAtT && (_hasContigFilter || _hasGenomeFilter || _hasGenomeGroupFilter)) {
+                    var _fltDirMask = 0;
+                    if (_hasContigFilter && _d._seqFlowMask) {
+                        for (var _fcs in GexfJS.params.activeContigFilter) {
+                            if ((_d.sequences && _d.sequences[_fcs]) || _d._seqFlowMask[_fcs]) {
+                                _fltDirMask |= (_d._seqFlowMask[_fcs] || 3);
+                            }
+                        }
+                    }
+                    if (_fltDirMask === 0 && _hasGenomeFilter && _d._genomeFlowMask) {
+                        for (var _fcg in GexfJS.params.activeGenomeFilter) {
+                            if ((_d.genomes && _d.genomes[_fcg]) || _d._genomeFlowMask[_fcg]) {
+                                _fltDirMask |= (_d._genomeFlowMask[_fcg] || 3);
+                            }
+                        }
+                    }
+                    if (_fltDirMask > 0) {
+                        _arrowAtT = Boolean(_fltDirMask & 1);
+                        _arrowAtS = Boolean(_fltDirMask & 2);
+                    }
+                }
+            }
 
             if (GexfJS.params.locusSpotlightActive) {
                 if (_spotEdge && (_spotEdge.hasEvent || _spotEdge.hasRef)) {
@@ -2051,7 +2148,7 @@ function traceMap() {
                         spotEdge: _spotEdge
                     });
                 } else {
-                    // Non-spotlighted edges go to soft masked tint (or faded edgeColorOverride) at default edge width
+                    // Non-spotlighted edges go to soft masked tint (or faded edgeColorOverride) at default edge width with arrowheads off
                     var _spotBgLW = (active_edge || ref_edge) ? Math.max(1.6, _baseEdgeW * 1.3) : _baseEdgeW;
                     var _spotPinE = (GexfJS.params.pinnedElements && GexfJS.params.pinnedElements['e_' + _d.id]) ? GexfJS.params.pinnedElements['e_' + _d.id] : null;
                     var _spotBgCol = _edgeOverride
@@ -2059,7 +2156,7 @@ function traceMap() {
                         : ((active_edge || ref_edge)
                             ? "rgba(155,168,180,0.42)"
                             : (_spotPinE ? maskColorStr(_spotPinE, 0.18) : "rgba(180,190,200,0.22)"));
-                    drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _coords, _coordt, _clrS, _clrT, _spotBgCol, _spotBgLW, false, _arrowAtS, _arrowAtT, false, false);
+                    drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _coords, _coordt, _clrS, _clrT, _spotBgCol, _spotBgLW, false, false, false, false, false);
                 }
             } else {
                 var _deferConservedTier = 0;
@@ -2133,6 +2230,8 @@ function traceMap() {
                         clrT: _clrT,
                         arrowAtS: _arrowAtS,
                         arrowAtT: _arrowAtT,
+                        inactiveAtS: _inactiveArrowAtS,
+                        inactiveAtT: _inactiveArrowAtT,
                         color: _color,
                         lineWidth: _lineW,
                         dashed: _isDashed,
@@ -2193,11 +2292,18 @@ function traceMap() {
         var sc = { x: c1.x + ox, y: c1.y + oy, r: c1.r };
         var tc = { x: c2.x + ox, y: c2.y + oy, r: c2.r };
 
-        var trackAtS = (dir === -1) ? true : ((dir === 1) ? false : Boolean(fallbackAtS));
-        var trackAtT = (dir === 1) ? true : ((dir === -1) ? false : Boolean(fallbackAtT));
+        var isSingleCenteredTrack = (!offsetPx);
+        var trackAtS = isSingleCenteredTrack
+            ? Boolean(fallbackAtS || dir === -1)
+            : ((dir === -1) ? true : ((dir === 1) ? false : Boolean(fallbackAtS)));
+        var trackAtT = isSingleCenteredTrack
+            ? Boolean(fallbackAtT || dir === 1)
+            : ((dir === 1) ? true : ((dir === -1) ? false : Boolean(fallbackAtT)));
+        var inactTrackAtS = Boolean(isSingleCenteredTrack && dir === 1 && fallbackAtS);
+        var inactTrackAtT = Boolean(isSingleCenteredTrack && dir === -1 && fallbackAtT);
 
         ctx.save();
-        drawEdgeWithOutwardArrows(ctx, sc, tc, clrS, clrT, color, lw, dashed, trackAtS, trackAtT, true, false);
+        drawEdgeWithOutwardArrows(ctx, sc, tc, clrS, clrT, color, lw, dashed, trackAtS, trackAtT, true, false, inactTrackAtS, inactTrackAtT);
 
         // Extra directional chevron in the middle of the track for Inversion / Spotlight card views
         var effSpan = len - (clrS || 0) - (clrT || 0);
@@ -2245,7 +2351,7 @@ function traceMap() {
                 drawSpotlightTrack(GexfJS.ctxGraphe, _ae.coords, _ae.coordt, _ae.clrS, _ae.clrT, rfCol, _ae.lineWidth, false, se.refDir, 0, _ae.arrowAtS, _ae.arrowAtT);
             }
         } else {
-            drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _ae.coords, _ae.coordt, _ae.clrS, _ae.clrT, _ae.color, _ae.lineWidth, _ae.dashed, _ae.arrowAtS, _ae.arrowAtT, true, false);
+            drawEdgeWithOutwardArrows(GexfJS.ctxGraphe, _ae.coords, _ae.coordt, _ae.clrS, _ae.clrT, _ae.color, _ae.lineWidth, _ae.dashed, _ae.arrowAtS, _ae.arrowAtT, true, false, _ae.inactiveAtS, _ae.inactiveAtT);
         }
     }
 
